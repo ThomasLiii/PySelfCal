@@ -1222,9 +1222,9 @@ def by_sky_range(blocks, b, num_sky, base, threads=1):
     the frames in order. Returns ``(blocks, b)``: the blocks (:class:`_Block`, their arrays views of one array per
     field; their entry counts left at zero) and ``b`` in the new order. ``base``: the column base per offset map of
     every frame of the solve. Each field is placed by ``threads`` threads, each over its own ranges and every row in
-    order, so the result does not depend on the thread count; the old blocks' arrays of a field are released once it
-    is placed (the extra memory at any time: one field's array, 4 bytes per row, each row's frame while the blocks are
-    made, and one counter per pixel)."""
+    order, so the result does not depend on the thread count; the rows' frames are placed first and each range's frames
+    read from them, and the old blocks' arrays of a field are released once it is placed (the extra memory at any
+    time: one field's array, 4 bytes per row, and one counter per pixel)."""
     require_numba()
     t0 = time.perf_counter()
     blocks = list(blocks)
@@ -1271,6 +1271,16 @@ def by_sky_range(blocks, b, num_sky, base, threads=1):
                 list(ex.map(work, range(T)))
         return dst
 
+    Fr = place(np.int32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range_frames(blk.sky, blk.frame_rows, frames32[bi],
+                                                                                   rng, nxt, lo, hi, dst))
+    del frames32
+    framed = []                                                            # each range's frames and their row ranges
+    for g in range(R):
+        fr = Fr[int(rstart[g]):int(rstart[g + 1])]
+        starts = np.flatnonzero(fr[1:] != fr[:-1]) + 1                     # each frame's first row in the range
+        framed.append((fr[np.concatenate(([0], starts))].astype(np.int64),
+                       np.concatenate(([0], starts, [fr.shape[0]])).astype(np.int64)))
+    del Fr
     X = place(blocks[0].x.dtype, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.x, rng, nxt, lo, hi, dst))
     for blk in blocks:
         blk.x = None
@@ -1280,12 +1290,10 @@ def by_sky_range(blocks, b, num_sky, base, threads=1):
     Wt = place(np.float32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.w, rng, nxt, lo, hi, dst))
     for blk in blocks:
         blk.w = None
-    Fr = place(np.int32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range_frames(blk.sky, blk.frame_rows, frames32[bi],
-                                                                                   rng, nxt, lo, hi, dst))
     bsrc = np.asarray(b)
     B = place(bsrc.dtype, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, bsrc[offsets[bi]:offsets[bi + 1]],
                                                                             rng, nxt, lo, hi, dst))
-    del bsrc, frames32
+    del bsrc
     Sk = place(np.int32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.sky, rng, nxt, lo, hi, dst))
     for blk in blocks:
         blk.sky = None
@@ -1293,14 +1301,11 @@ def by_sky_range(blocks, b, num_sky, base, threads=1):
     out = []
     for g in range(R):
         r0, r1 = int(rstart[g]), int(rstart[g + 1])
-        fr = Fr[r0:r1]
-        starts = np.flatnonzero(fr[1:] != fr[:-1]) + 1                     # each frame's first row in the range
-        frame_rows = np.concatenate(([0], starts, [r1 - r0])).astype(np.int64)
-        frames = fr[np.concatenate(([0], starts))].astype(np.int64)
+        frames, frame_rows = framed[g]
         blk = _Block(frames, frame_rows, Sk[r0:r1], X[r0:r1], Y[r0:r1], Wt[r0:r1], np.flatnonzero(B[r0:r1] == 0), 0)
         blk.base = base[frames]
         out.append(blk)
-    del Fr
+    del framed
     logger.info(f"Rows grouped by sky range: {m} rows in {len(out)} blocks of reference-pixel ranges "
                 f"({time.perf_counter() - t0:.1f} s, {T} threads).")
     return out, B

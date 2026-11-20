@@ -526,13 +526,20 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
         tail.indices = tail.indices.astype(np.int32, copy=False)
         tail.indptr = tail.indptr.astype(np.int32, copy=False)
 
-    # The right-hand side: float32 when every value is exactly representable (the stored path's rule).
+    # The right-hand side: float32 when every value is exactly representable (the stored path's rule), the pieces
+    # copied in one at a time and each released once copied (never the pieces and the whole at once).
     pieces = b_pieces + tail_b
+    del b_pieces, tail_b
     can_f32 = all(p.dtype == np.float32 or p.size == 0 or np.array_equal(p, p.astype(np.float32).astype(np.float64))
                   for p in pieces)
-    full_b = (np.concatenate([p.astype(np.float32, copy=False) for p in pieces]) if can_f32
-              else np.concatenate(pieces))
-    del b_pieces, tail_b, pieces
+    full_b = np.empty(sum(int(p.shape[0]) for p in pieces),
+                      dtype=np.float32 if can_f32 else np.result_type(*[p.dtype for p in pieces]))
+    pos = 0
+    while pieces:
+        p = pieces.pop(0)
+        full_b[pos:pos + p.shape[0]] = p
+        pos += int(p.shape[0])
+        del p
 
     if row_order == 'sky':
         entries = sum(blk.nnz for blk in blocks)
