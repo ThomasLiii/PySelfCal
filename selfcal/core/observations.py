@@ -1215,16 +1215,18 @@ def _place_by_range_frames(sky, frame_rows, frames, rng, nxt, g_lo, g_hi, dst):
             dst[d] = frames[f]
 
 
-def by_sky_range(blocks, b, num_sky, base, threads=1):
+def by_sky_range(blocks, b, num_sky, base, threads=1, out=None):
     """The frame-ordered data ``blocks`` (in row order) and their right-hand side ``b`` regrouped by ranges of reference
     pixels: as many blocks as before (fewer when a pixel alone holds more rows than a block's share), each the rows of
     one range of pixels, about equal rows each, in their order before, so a frame's rows in a range stay together and
     the frames in order. Returns ``(blocks, b)``: the blocks (:class:`_Block`, their arrays views of one array per
-    field; their entry counts left at zero) and ``b`` in the new order. ``base``: the column base per offset map of
-    every frame of the solve. Each field is placed by ``threads`` threads, each over its own ranges and every row in
-    order, so the result does not depend on the thread count; the rows' frames are placed first and each range's frames
-    read from them, and the old blocks' arrays of a field are released once it is placed (the extra memory at any
-    time: one field's array, 4 bytes per row, and one counter per pixel)."""
+    field; their entry counts left at zero) and ``b`` in the new order. ``base``: the column
+    base per offset map of every frame of the solve. Each field is placed by ``threads`` threads, each over its own
+    ranges and every row in order, so the result does not depend on the thread count; the rows' frames are placed
+    first and each range's frames read from them, and the old blocks' arrays of a field are released once it is
+    placed (the extra memory at any time: one field's array, 4 bytes per row, and one counter per pixel). ``b``: an
+    array, or a copy on disk read a block at a time (:class:`~selfcal.core.spill.ParkedVector`: then the right-hand
+    side is in memory once, in the new order, never twice; into ``out`` when given)."""
     require_numba()
     t0 = time.perf_counter()
     blocks = list(blocks)
@@ -1232,8 +1234,8 @@ def by_sky_range(blocks, b, num_sky, base, threads=1):
     offsets = np.zeros(len(blocks) + 1, dtype=np.int64)
     np.cumsum(sizes, out=offsets[1:])
     m = int(offsets[-1])
-    if np.asarray(b).shape[0] != m:
-        raise ValueError(f"by_sky_range: {np.asarray(b).shape[0]} right-hand-side values for {m} rows")
+    if int(b.shape[0]) != m:
+        raise ValueError(f"by_sky_range: {int(b.shape[0])} right-hand-side values for {m} rows")
     counts = np.zeros(int(num_sky), dtype=np.int64)
     for blk in blocks:
         _count_rows(blk.sky, counts)
@@ -1290,25 +1292,39 @@ def by_sky_range(blocks, b, num_sky, base, threads=1):
     Wt = place(np.float32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.w, rng, nxt, lo, hi, dst))
     for blk in blocks:
         blk.w = None
-    bsrc = np.asarray(b)
-    B = place(bsrc.dtype, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, bsrc[offsets[bi]:offsets[bi + 1]],
-                                                                            rng, nxt, lo, hi, dst))
-    del bsrc
+    if isinstance(b, np.ndarray):
+        bsrc = b
+        B = place(bsrc.dtype, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, bsrc[offsets[bi]:offsets[bi + 1]],
+                                                                                rng, nxt, lo, hi, dst))
+        del bsrc
+    else:                                     # a copy on disk: each block's values read once, placed by the threads
+        B = np.empty(m, dtype=b.dtype) if out is None else out
+        nxt = rstart[:-1].copy()
+        with ThreadPoolExecutor(max_workers=T) as ex:
+            for bi, blk in enumerate(blocks):
+                seg = np.asarray(b[int(offsets[bi]):int(offsets[bi + 1])])
+
+                def work(t, blk=blk, seg=seg):
+                    g_lo, g_hi = int(gcut[t]), int(gcut[t + 1])
+                    if g_hi > g_lo:
+                        _place_by_range(blk.sky, seg, rng, nxt, g_lo, g_hi, B)
+                list(ex.map(work, range(T)))
+                del seg
     Sk = place(np.int32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.sky, rng, nxt, lo, hi, dst))
     for blk in blocks:
         blk.sky = None
     del rng, blocks
-    out = []
+    grouped = []
     for g in range(R):
         r0, r1 = int(rstart[g]), int(rstart[g + 1])
         frames, frame_rows = framed[g]
         blk = _Block(frames, frame_rows, Sk[r0:r1], X[r0:r1], Y[r0:r1], Wt[r0:r1], np.flatnonzero(B[r0:r1] == 0), 0)
         blk.base = base[frames]
-        out.append(blk)
+        grouped.append(blk)
     del framed
-    logger.info(f"Rows grouped by sky range: {m} rows in {len(out)} blocks of reference-pixel ranges "
+    logger.info(f"Rows grouped by sky range: {m} rows in {len(grouped)} blocks of reference-pixel ranges "
                 f"({time.perf_counter() - t0:.1f} s, {T} threads).")
-    return out, B
+    return grouped, B
 
 
 def warm_up():

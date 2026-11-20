@@ -425,7 +425,7 @@ def _compaction(pixel_counts, drop_cols, constraint_blocks, total_cols, alloc):
 
 def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, num_sky_blocks, sky_rhs_moments,
                  constraint_blocks, min_observations, offset_min_observations, expansion, functions='computed',
-                 row_order='frame'):
+                 row_order='frame', rhs_dir=None):
     """``setup_lsqr(matrix='compact')``: the system as an :class:`~selfcal.core.observations.ObservationTable`.
 
     The workers build each batch's rows as always and ship their observations with the batch's share of the
@@ -433,8 +433,9 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     stored matrix's collation adds them, so the pixel state is the same bytes. The coverage floor, the constraint
     rows (a small stored matrix after the data rows), the column compaction and the right-hand side then follow the
     stored path's rules. ``row_order='sky'``: the data rows and their right-hand side are then regrouped by ranges of
-    reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor. Returns the
-    :class:`SetupResult`, or ``(None, None)`` when no subframe has data.
+    reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor; with ``rhs_dir``, the
+    right-hand side in its first order is parked there meanwhile and placed back from the copy, so it is never in
+    memory twice. Returns the :class:`SetupResult`, or ``(None, None)`` when no subframe has data.
     """
     from .observations import ObservationTable, _Block, _Expansion, by_sky_range
     total_cols = layout.total_cols
@@ -543,9 +544,25 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
 
     if row_order == 'sky':
         entries = sum(blk.nnz for blk in blocks)
-        blocks, b_data = by_sky_range(blocks, full_b[:n_obs], num_sky, gbase, threads=max_workers)
-        full_b[:n_obs] = b_data
-        del b_data, gbase
+        if rhs_dir is None:
+            blocks, b_data = by_sky_range(blocks, full_b[:n_obs], num_sky, gbase, threads=max_workers)
+            full_b[:n_obs] = b_data
+            del b_data
+        else:
+            from .spill import ParkedVector
+            parked = ParkedVector(full_b[:n_obs], rhs_dir, label='the right-hand side (while the rows are regrouped)')
+            if not parked.available:
+                raise RuntimeError(f"rhs_on_disk: the right-hand side could not be parked ({parked.reason})")
+            tail_values, dt = full_b[n_obs:].copy(), full_b.dtype
+            del full_b
+            full_b = np.empty(n_obs + tail_values.shape[0], dtype=dt)        # filled as the rows are placed
+            try:
+                blocks, _ = by_sky_range(blocks, parked, num_sky, gbase, threads=max_workers, out=full_b[:n_obs])
+            finally:
+                parked.discard()
+            full_b[n_obs:] = tail_values
+            del tail_values
+        del gbase
     table = ObservationTable(blocks, tail, n_active, model, threads=max_workers, functions=functions,
                              row_order=row_order, entries=entries if row_order == 'sky' else None)
     if drop_cols is not None:
@@ -604,7 +621,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                min_observations: int | None = None,
                offset_min_observations: list | None = None,
                matrix: str = 'stored', window_edge: str = 'partial', functions: str = 'computed',
-               row_order: str = 'frame') -> SetupResult:
+               row_order: str = 'frame', rhs_on_disk: bool = False) -> SetupResult:
     """Prepares the LSQR matrix A and vector b for all subframes in parallel.
 
     ``matrix``: how the matrix is kept. ``'stored'`` (default): its entries, as a csr matrix or the block storages
@@ -617,8 +634,10 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     mostly zero packed: faster passes for a larger table, the same values). ``row_order``, with the table:
     ``'frame'`` (each frame's rows together, the stored matrix's order) or ``'sky'`` (the rows regrouped by ranges of
     reference pixels, in their order within each: :func:`selfcal.core.observations.by_sky_range`; the same rows in
-    another order, so the sums over rows round differently). ``moments_only`` and ``reduce`` build no matrix and
-    ignore these.
+    another order, so the sums over rows round differently). ``rhs_on_disk``, with ``row_order='sky'``: the
+    right-hand side is parked in ``batch_spill_dir`` while the rows are regrouped and placed back from the copy, so it
+    is never in memory twice (``sc.Numerics(row_vectors=False)``; the same bytes, a write and a read of the right-hand
+    side more). ``moments_only`` and ``reduce`` build no matrix and ignore these.
 
     ``fixed_sky``: the sky is known and already subtracted from the data (by a
     frame hook): no sky entries and no sky damping rows are emitted, so the
@@ -845,6 +864,9 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                          "ranges of reference pixels)")
     if row_order == 'sky' and matrix != 'compact':
         raise ValueError("row_order='sky' orders the observation table's rows: it needs matrix='compact'")
+    if rhs_on_disk and (row_order != 'sky' or batch_spill_dir is None):
+        raise ValueError("rhs_on_disk parks the right-hand side while the rows are regrouped: it needs row_order='sky' "
+                         "and a batch_spill_dir to park it in")
     compact = matrix == 'compact' and not moments_only and reduce is None
     if compact:
         from .observations import require_numba
@@ -1253,7 +1275,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                             num_sky=num_sky, num_sky_blocks=num_sky_blocks, sky_rhs_moments=sky_rhs_moments,
                             constraint_blocks=_constraint_blocks, min_observations=min_observations,
                             offset_min_observations=offset_min_observations, expansion=expansion, functions=functions,
-                            row_order=row_order)
+                            row_order=row_order, rhs_dir=batch_spill_dir if rhs_on_disk else None)
 
     # Per-batch streaming accumulators for pixel_counts and pixel_fisher.
     # Allocated up front and accumulated batch-by-batch as worker results

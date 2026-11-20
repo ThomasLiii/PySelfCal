@@ -75,6 +75,11 @@ def setup_options(recipe, compute, instrument) -> dict:
             raise ConfigError(f"Numerics(row_order={recipe.numerics.row_order!r}) orders the observation table's rows: "
                               "it needs sc.Compute(matrix='compact')")
         options['row_order'] = recipe.numerics.row_order
+    if not recipe.numerics.row_vectors:
+        if compute.matrix != 'compact' or compute.scratch is None:
+            raise ConfigError("Numerics(row_vectors=False) keeps the right-hand side on the scratch disk and makes the "
+                              "rows a piece at a time: it needs sc.Compute(matrix='compact', scratch=...)")
+        options['rhs_on_disk'] = True             # the right-hand side regrouped through the scratch disk
     return options
 
 
@@ -100,6 +105,8 @@ def solver_options(recipe) -> dict:
             raise ConfigError(f"Numerics(gradient={recipe.numerics.gradient!r}) is CGLS's (Fit(method='cgls')); "
                               f"the recipe's method is {fit.method!r}")
         out['gradient'] = recipe.numerics.gradient
+    if not recipe.numerics.row_vectors:
+        out['row_vectors'] = False
     return out
 
 

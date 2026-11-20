@@ -723,6 +723,17 @@ class Numerics(Config):
     product each own whole blocks, and so the sky columns of their pixels, which they sum in place: only the offset
     columns need a private buffer per thread (``threads x offset columns`` in place of ``threads x columns``). The same
     rows in another order, so the sums round differently.
+    ``row_vectors``: whether the solve keeps vectors of one value per observation (row) in memory. False (CGLS with
+    ``gradient='recurrence'``, ``row_order='sky'``, ``sc.Compute(matrix='compact')``): none after the observation
+    table is built. The right-hand side goes to the scratch disk during the build's regrouping of the rows and stays
+    there, read a piece at a time; each pass over the table makes ``A p`` or the residual ``b - A x`` a piece of rows
+    at a time; the residual's norm is carried by recurrence between the exact recomputations. What it costs: where the
+    recurrence recomputes the gradient from the residual it carries (when the gradient's norm grows, about every other
+    iteration on a large solve) this form makes ``b - A x`` from the disk copy, two makings of those rows and a read of
+    the right-hand side, so an iteration makes the rows about as often as the default ``'recomputed'`` does; the
+    iterates agree with ``gradient='recurrence'``'s to the rounding, not bit for bit; and the scratch disk holds the
+    right-hand side (4 bytes per observation, 8 when it is not float32). What it saves: 8 bytes per observation in the
+    iterations (12 with the recurrence's float64 residual) and 4 to 8 at the build's regrouping.
     The defaults are production's, so any machine reproduces production bit for bit.
     """
     threads: int = 48
@@ -733,6 +744,7 @@ class Numerics(Config):
     rmatvec_threads: int | None = None
     gradient: Literal['recomputed', 'recurrence'] = added('recomputed', since='2026-10')
     row_order: Literal['frame', 'sky'] = added('frame', since='2026-11')
+    row_vectors: bool = added(True, since='2026-11')
 
     def _validate(self):
         for k in ('threads', 'batch', 'mosaic_batch', 'coadd_batch'):
@@ -744,6 +756,9 @@ class Numerics(Config):
             raise ConfigError(f"Numerics(gradient={self.gradient!r}): 'recomputed' or 'recurrence'")
         if self.row_order not in ('frame', 'sky'):
             raise ConfigError(f"Numerics(row_order={self.row_order!r}): 'frame' or 'sky'")
+        if not self.row_vectors and (self.gradient != 'recurrence' or self.row_order != 'sky'):
+            raise ConfigError("Numerics(row_vectors=False) keeps no row-length vector: it needs gradient='recurrence' "
+                              "and row_order='sky'")
 
 
 @dataclass(frozen=True)
