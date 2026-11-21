@@ -197,9 +197,11 @@ def _same_solve(stored, compact, tmp_path, residual=True, **kw):
 
 
 # =================================================================== the matrix
-def test_the_rows_are_the_stored_matrix(tmp_path):
-    """One constant sky term and one chunk map: the entries, the right-hand side and the pixel state."""
-    stored, compact = _both(_frames(tmp_path))
+@pytest.mark.parametrize('batch_size', [3, 1])
+def test_the_rows_are_the_stored_matrix(tmp_path, batch_size):
+    """One constant sky term and one chunk map: the entries, the right-hand side and the pixel state; with one frame
+    per batch, more batches (7) than the build hands out at once (twice the 2 workers)."""
+    stored, compact = _both(_frames(tmp_path), batch_size=batch_size)
     _same_matrix(stored, compact)
     assert compact.A.nnz == _to_csr(stored.A).nnz
     assert compact.A.shape == stored.A.shape

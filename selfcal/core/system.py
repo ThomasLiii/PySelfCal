@@ -16,7 +16,7 @@ import os
 import shutil
 import tempfile
 import threading
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 from concurrent.futures import TimeoutError as _FutTimeout
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing.shared_memory import SharedMemory
@@ -441,8 +441,10 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor. ``rhs_dir`` (with
     ``row_order='sky'``): the right-hand side is never in memory: each batch's goes to an unnamed file there as it
     arrives (float64, exact), the regrouping places it from that file into another, memory-mapped, in the dtype the
-    rule below gives (the same bytes), and that map is the result's ``b``; the files go when they are closed. Returns
-    the :class:`SetupResult`, or ``(None, None)`` when no subframe has data.
+    rule below gives (the same bytes), and that map is the result's ``b``; the files go when they are closed. At most
+    ``2 * max_workers`` batches are handed out and not yet folded, so the results waiting for their turn in batch order
+    stay bounded when the fold is slower than the workers. Returns the :class:`SetupResult`, or ``(None, None)`` when
+    no subframe has data.
     """
     from .observations import ObservationTable, _Block, _Expansion, by_sky_range
     total_cols = layout.total_cols
@@ -482,24 +484,41 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
         n_entries += int(r['n_entries'])
         return b
 
+    # A finished batch's arrays wait in shared memory until its turn in batch order, so at most twice as many batches
+    # as workers are handed out and not yet folded (each worker one running, one finished and waiting); the next goes
+    # out as one is folded. When the fold is slower than the workers, the waiting results stay bounded.
+    in_flight = 2 * max_workers
+    queue = iter(enumerate(batched_tasks))
     try:
         with ProcessPoolExecutor(max_workers=max_workers, mp_context=worker_pool_context()) as executor:
-            futures = {executor.submit(_prep_lsqr_batch_worker, batch): i for i, batch in enumerate(batched_tasks)}
-            pending, next_id = {}, 0
-            for future in tqdm(as_completed(futures), total=len(futures), desc="Building the observation table",
-                               disable=not _state.progress_enabled):
-                pending[futures[future]] = future.result()
-                while next_id in pending:                 # batch-id order: the moments' float64 sums depend on it
-                    r = pending.pop(next_id)
-                    next_id += 1
-                    if r is not None:
-                        piece = fold(r)
-                        if raw is None:
-                            b_pieces.append(piece)
-                        else:
-                            raw_f32 = raw_f32 and _float32_exact(piece)
-                            np.asarray(piece, dtype=np.float64).tofile(raw)
-                        del piece
+            futures, pending, next_id = {}, {}, 0
+
+            def submit():
+                for i, batch in queue:
+                    futures[executor.submit(_prep_lsqr_batch_worker, batch)] = i
+                    return
+
+            for _ in range(in_flight):
+                submit()
+            with tqdm(total=len(batched_tasks), desc="Building the observation table",
+                      disable=not _state.progress_enabled) as bar:
+                while futures:
+                    done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        pending[futures.pop(future)] = future.result()
+                        bar.update()
+                    while next_id in pending:             # batch-id order: the moments' float64 sums depend on it
+                        r = pending.pop(next_id)
+                        next_id += 1
+                        if r is not None:
+                            piece = fold(r)
+                            if raw is None:
+                                b_pieces.append(piece)
+                            else:
+                                raw_f32 = raw_f32 and _float32_exact(piece)
+                                np.asarray(piece, dtype=np.float64).tofile(raw)
+                            del piece
+                        submit()
     finally:
         for shm in shm_objects:
             shm.close()
