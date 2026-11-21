@@ -759,11 +759,17 @@ The transpose product's thread count changes the last bits, so it lives in the r
 `sc.Numerics(rmatvec_threads=...)` (None: the solver's threads, capped by a 16 GB buffer).
 `sc.Numerics(gradient='recurrence')` lets CGLS carry its gradient along from the transpose product of the matvec's
 own result instead of recomputing it from the residual: on the observation table (`sc.Compute(matrix='compact')`)
-that product comes from the matvec's pass, so an iteration makes the rows once instead of twice. The two forms agree
-within rounding; the option is off by default. `sc.Numerics(row_order='sky')` regroups the table's rows into blocks by
+that product comes from the matvec's pass, so an iteration makes the rows once instead of twice (once more when the
+gradient's norm grows, where it is recomputed from the residual). The two forms agree within rounding; the option is
+off by default. `sc.Numerics(row_order='sky')` regroups the table's rows into blocks by
 ranges of reference pixels, each range's rows in frame order: the transpose product's threads then each own whole
 blocks and sum their pixels' sky columns in place, so only the offset columns need a private buffer per thread. The
 same rows in another order, so the sums round differently; off by default, and refused without the table.
+`sc.Numerics(row_vectors=False)` (with `gradient='recurrence'`, `row_order='sky'` and `sc.Compute(scratch=)`) keeps
+no vector of one value per observation after the build, for solves too large for them: the right-hand side stays on
+the scratch disk, `A p` and the residual are made a piece of rows at a time, and where the recurrence recomputes the
+gradient from its residual this form makes `b - A x` again, so an iteration costs about what the default's does; the
+iterates agree with the recurrence's to the rounding.
 
 ### The command line
 
