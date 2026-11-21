@@ -1283,6 +1283,7 @@ def by_sky_range(blocks, b, num_sky, base, threads=1, out=None):
         starts = np.flatnonzero(fr[1:] != fr[:-1]) + 1                     # each frame's first row in the range
         framed.append((fr[np.concatenate(([0], starts))].astype(np.int64),
                        np.concatenate(([0], starts, [fr.shape[0]])).astype(np.int64)))
+    fr = None                                    # the loop's last view of Fr would keep the whole array allocated
     del Fr
     X = place(blocks[0].x.dtype, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.x, rng, nxt, lo, hi, dst))
     for blk in blocks:
