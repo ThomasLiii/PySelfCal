@@ -405,7 +405,12 @@ Key knobs (per map `m`; the block field, then the model's setting, in parenthese
   covered unknown (17 GB for 30 patterns on 71 M columns). Each value is the same product of the two axis functions
   and the column's norm, taken in the same order, so the setup's results are the same bits. A constraint on a sky
   term (`sc.Sky(exclude=...)`) changes the patterns, and the setup then keeps them as an array, as does
-  `sc.Deflate(exclude=sc.Degenerate(...))` from its re-basing on.
+  `sc.Deflate(exclude=sc.Degenerate(...))` from its re-basing on. The first pass's threads each keep the offsets'
+  response to the patterns, `8 × patterns` bytes per offset column per thread (4 GB at 3.3 M offset columns and 150
+  patterns); `sc.Deflate(thread_rows='contiguous')` gives each thread one run of consecutive row chunks and keeps the
+  response of the offset columns its rows touch alone (a fraction of them with rows in frame order or grouped by sky
+  range; the log says how many), off by default: the same products summed in another grouping, so the setup's
+  results differ in the last bits.
 - **The sky-signature exclusion without the deflation's vectors** (`sc.Deflate(direct=False)`): a deflated solve
   keeps the pattern directions and their images, `2 × 4 × patterns` bytes per covered unknown with float32 products
   and twice that while its setup makes them, which on a large field with several sky terms outgrows the matrix itself

@@ -1226,9 +1226,15 @@ class Deflation:
                 fpos = np.full(n_off, -1, dtype=_IDX)
                 fpos[is_F] = np.arange(nF)
 
+            # Deflate(thread_rows='contiguous'): each thread one run of consecutive chunks, keeping the response of the
+            # offset columns its rows touch alone (rows of its R^T in the order it meets them: order, pos)
+            touched = getattr(self.settings, 'thread_rows', 'interleaved') == 'contiguous'
+
             def pass1(my):
                 sky_norm2 = np.zeros(k)
-                Rt = np.zeros((n_off, k))
+                Rt = np.zeros((0 if touched else n_off, k))
+                if touched:
+                    pos, order = np.full(n_off, -1, dtype=np.int64), np.zeros(0, dtype=np.int64)
                 Gt = None
                 t_g = 0.0
                 slot = _Slot()                                    # this share's chunk buffers, reused chunk to chunk
@@ -1252,7 +1258,18 @@ class Deflation:
                             offs.append((oc, oid))
                     sky_norm2 += np.einsum('ij,ij->j', U, U)
                     for (ip, ci, dd), _oid in offs:
-                        _sparsetools.csc_matvecs(n_off, nr, k, ip, ci, dd, U, Rt)
+                        if not touched:
+                            _sparsetools.csc_matvecs(n_off, nr, k, ip, ci, dd, U, Rt)
+                            continue
+                        new = np.unique(ci[pos[ci] < 0])
+                        if new.size:
+                            pos[new] = np.arange(order.size, order.size + new.size)
+                            order = np.concatenate((order, new))
+                            if order.size > Rt.shape[0]:
+                                grown = np.zeros((max(order.size, 2 * Rt.shape[0]), k))
+                                grown[:Rt.shape[0]] = Rt
+                                Rt = grown
+                        _sparsetools.csc_matvecs(Rt.shape[0], nr, k, ip, pos[ci].astype(ci.dtype), dd, U, Rt)
                     tg = time.perf_counter()
                     if not split:
                         # the chunk's share of the offsets' normal matrix, from its offset entries whole (the pieces
@@ -1276,16 +1293,24 @@ class Deflation:
                         del gf, sf
                     t_g += time.perf_counter() - tg
                     del U, offs
-                return sky_norm2, Rt, Gt, t_g
+                return sky_norm2, ((Rt[:order.size], order) if touched else Rt), Gt, t_g
 
-            parts = self._over_chunks(descs, pass1)
+            parts = self._over_chunks(descs, pass1, contiguous=touched)
+            kept = [int(p[1][1].size) for p in parts] if touched else None      # each thread's offset columns
             sky_norm2 = parts[0][0].copy()
-            Rt = parts[0][1]
+            if touched:
+                Rt = np.zeros((n_off, k))
+                Rt[parts[0][1][1]] = parts[0][1][0]
+            else:
+                Rt = parts[0][1]
             gthreads = [p[2] for p in parts if p[2] is not None]
             t_g = parts[0][3]
             for p in parts[1:]:
                 sky_norm2 += p[0]
-                Rt += p[1]
+                if touched:
+                    Rt[p[1][1]] += p[1][0]
+                else:
+                    Rt += p[1]
                 t_g = max(t_g, p[3])
             del parts
             R = np.ascontiguousarray(Rt.T)
@@ -1347,6 +1372,8 @@ class Deflation:
                     f"blocks (largest {info['largest']}, {info['zero_eigenvalues']} zero eigenvalues"
                     + (f"; {info['hubs']} columns shared by many frames eliminated by a Schur complement" if info.get('hubs') else '')
                     + (f"; {info['held']} columns of the terms Deflate(offsets=) leaves out held at zero" if info.get('held') else '')
+                    + (f"; the threads' contiguous rows touched {min(kept)} to {max(kept)} of the {n_off} offset columns"
+                       if kept else '')
                     + f"), normal-equation residual {self.pairing_residual:.1e}; the {k} patterns are left to the "
                     f"iterations (no stored directions); pass {t_pass1:.1f} s (the offsets' normal matrix {t_g:.1f} s of "
                     f"a thread's, with the reduction), blocks {time.perf_counter() - t:.1f} s; setup {self.setup_s:.1f} s")
@@ -1786,13 +1813,19 @@ class Deflation:
         return self._projector
 
     # ---------------------------------------------------------------- the sweeps over the matrix (float64, threaded)
-    def _over_chunks(self, descs, fn):
-        """``fn(my)`` for each thread's share ``my`` of the row-chunk descriptors (round robin, so the share depends
-        on the thread count only); returns the threads' results in thread order (one result without a pool)."""
+    def _over_chunks(self, descs, fn, contiguous=False):
+        """``fn(my)`` for each thread's share ``my`` of the row-chunk descriptors (round robin, or with ``contiguous``
+        one run of consecutive chunks of about equal rows each, so the share depends on the thread count only); returns
+        the threads' results in thread order (one result without a pool)."""
         if self._pool is None:
             return [fn(descs)]
         nt = max(1, min(self._pool._max_workers, len(descs)))
-        shares = [descs[j::nt] for j in range(nt)]
+        if contiguous:
+            cum = np.cumsum([int(d[2]) - int(d[1]) for d in descs])
+            cuts = [0, *np.searchsorted(cum, cum[-1] * np.arange(1, nt) / nt, side='right').tolist(), len(descs)]
+            shares = [descs[a:b] for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
+        else:
+            shares = [descs[j::nt] for j in range(nt)]
         return list(self._pool.map(fn, shares))
 
     def _transposed_products(self, storage, images, m, n_sky_S, extra=None, value=None):

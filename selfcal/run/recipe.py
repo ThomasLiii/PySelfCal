@@ -407,6 +407,14 @@ class Deflate(Config):
     would not fit in memory. Needs a term with ``exclude=SkySignature`` (nothing else reads the responses); not with
     ``exclude=Degenerate``, which reads the decomposition of the pattern space.
 
+    ``thread_rows``: how the setup's first pass shares the matrix's rows among its threads. ``'interleaved'`` (the
+    default): the row chunks dealt to the threads in turn, each thread keeping the response of every offset column to
+    the patterns (``8 x patterns`` bytes per offset column, per thread). ``'contiguous'``: each thread one run of
+    consecutive chunks, keeping the response of the offset columns its rows touch alone: with rows in frame order or
+    grouped by sky range (``Numerics(row_order=)``) a fraction of them, so less memory per thread for the same work.
+    The same products summed in another grouping: the setup's results differ in the last bits (deterministic for a
+    thread count).
+
     Cost: two float64 passes over the matrix with all the patterns at the start, one at the end (and
     one per snapshot); memory and per-iteration work of ``2 x 4 x patterns`` bytes per covered unknown
     with float32 products (``2 x 8`` with float64; four passes over them per iteration, six with LSQR), with :attr:`patterns_per_term` patterns per deflated term.
@@ -421,10 +429,13 @@ class Deflate(Config):
     exclude: Degenerate | None = added(None, since='2026-10')
     offsets: tuple[str, ...] | None = added(None, since='2026-10')
     direct: bool = added(True, since='2026-11')
+    thread_rows: Literal['interleaved', 'contiguous'] = added('interleaved', since='2026-11')
 
     def _validate(self):
         if not 0 <= self.order <= 16:
             raise ConfigError(f"Deflate(order={self.order}): 0 to 16")
+        if self.thread_rows not in ('interleaved', 'contiguous'):
+            raise ConfigError(f"Deflate(thread_rows={self.thread_rows!r}): 'interleaved' or 'contiguous'")
         if not isinstance(self.direct, bool):
             raise ConfigError(f"Deflate(direct={self.direct!r}): True (the patterns solved directly) or False (their "
                               "offset responses alone, the patterns left to the iterations)")
