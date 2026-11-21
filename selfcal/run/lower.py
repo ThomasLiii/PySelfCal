@@ -316,7 +316,8 @@ def lower(field, recipe=None, *, task='cal', jobs=None, tiles=None, passes=None,
             make_mosaic=coadd is not None, instrument_maps=coadd is not None and coadd.instrument_maps,
             cal_override=cal, passes=None if passes is None else passes_spec(passes),
             start=None if starts is None else {j.name: starts[j.name] for j in group}, snapshots=snapshots,
-            monitor=monitor, gauge=recipe.fit.gauge)
+            monitor=monitor, gauge=recipe.fit.gauge,
+            memory_guard=True if compute.memory_guard is None else bool(compute.memory_guard))
         if tiles is not None:
             spec.suffix = _suffix(tiles.tile_name, recipe.name)
             spec.tiling = tiling_spec(tiles, field, recipe, compute, scratch, frames_dir)

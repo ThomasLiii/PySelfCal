@@ -827,6 +827,23 @@ def test_clip_groups_resolve_on_the_primary_chunk_map():
             clip_groups(ctx, bad)
 
 
+def test_calibrations_start_the_memory_guard(monkeypatch):
+    """Every calibration, plain or tiled, runs the memory guard unless ``Compute(memory_guard=False)``; a process runs
+    one guard thread, however many actions start it."""
+    from selfcal.run import staging
+    camera = sc.Camera((DET, DET), chunks=N_CHUNK_SIDE)
+    (spec,) = lower(sc.Field('/tmp/guard_field', camera, 20.0), sc.Recipe(coadd=None), jobs=ALL)
+    assert spec.memory_guard is True
+    off = sc.Field('/tmp/guard_field', camera, 20.0, compute=sc.Compute(memory_guard=False))
+    assert lower(off, sc.Recipe(coadd=None), jobs=ALL)[0].memory_guard is False
+    monkeypatch.setattr(staging, '_RSS_STATE', {'peak_kb': 0, 'aborting': False, 'thread': None})
+    monkeypatch.setattr(staging, '_rss_guardrail_loop', lambda *args: None)
+    staging.start_rss_guardrail()
+    first = staging._RSS_STATE['thread']
+    staging.start_rss_guardrail()
+    assert first is not None and staging._RSS_STATE['thread'] is first
+
+
 def test_a_fit_clipped_per_chunk_group_runs():
     _state.set_progress(False)
     tmp = tempfile.mkdtemp(prefix='selfcal_clip_')
