@@ -77,7 +77,7 @@ def test_the_passes_are_the_vector_products(tmp_path, threads, constrained):
 
 def test_the_right_hand_side_regrouped_through_the_disk_is_the_same(tmp_path):
     """``setup_lsqr(rhs_on_disk=True)``: the table and the right-hand side are those of the regrouping in memory, bit
-    for bit, and the parked copy is gone afterwards."""
+    for bit; the right-hand side is a map of an unnamed file (never in memory), and nothing is left in the directory."""
     paths = _frames(tmp_path)
     spill = tmp_path / 'spill'
     a = _grouped(paths)
@@ -87,7 +87,8 @@ def test_the_right_hand_side_regrouped_through_the_disk_is_the_same(tmp_path):
     for x, y in zip(a.A.blocks, c.A.blocks):
         for name in ('frames', 'frame_rows', 'sky', 'x', 'y', 'w', 'zb', 'fl', 'base'):
             np.testing.assert_array_equal(getattr(x, name), getattr(y, name))
-    assert not list(spill.glob('selfcal_parked_*'))
+    assert isinstance(c.b, np.memmap)
+    assert not [p for p in spill.rglob("*") if p.is_file()]
 
 
 def test_the_solve_without_row_vectors(tmp_path):

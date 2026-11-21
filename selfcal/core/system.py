@@ -423,6 +423,11 @@ def _compaction(pixel_counts, drop_cols, constraint_blocks, total_cols, alloc):
     return active_mask, col_map, n_active
 
 
+def _float32_exact(p) -> bool:
+    """Whether every value of ``p`` is exactly a float32 (the right-hand side is then kept in float32)."""
+    return p.dtype == np.float32 or p.size == 0 or np.array_equal(p, p.astype(np.float32).astype(np.float64))
+
+
 def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, num_sky_blocks, sky_rhs_moments,
                  constraint_blocks, min_observations, offset_min_observations, expansion, functions='computed',
                  row_order='frame', rhs_dir=None):
@@ -433,9 +438,11 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     stored matrix's collation adds them, so the pixel state is the same bytes. The coverage floor, the constraint
     rows (a small stored matrix after the data rows), the column compaction and the right-hand side then follow the
     stored path's rules. ``row_order='sky'``: the data rows and their right-hand side are then regrouped by ranges of
-    reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor; with ``rhs_dir``, the
-    right-hand side in its first order is parked there meanwhile and placed back from the copy, so it is never in
-    memory twice. Returns the :class:`SetupResult`, or ``(None, None)`` when no subframe has data.
+    reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor. ``rhs_dir`` (with
+    ``row_order='sky'``): the right-hand side is never in memory: each batch's goes to an unnamed file there as it
+    arrives (float64, exact), the regrouping places it from that file into another, memory-mapped, in the dtype the
+    rule below gives (the same bytes), and that map is the result's ``b``; the files go when they are closed. Returns
+    the :class:`SetupResult`, or ``(None, None)`` when no subframe has data.
     """
     from .observations import ObservationTable, _Block, _Expansion, by_sky_range
     total_cols = layout.total_cols
@@ -447,6 +454,10 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     pixel_cross = {p: np.zeros(num_sky, dtype=np.float64) for p in pairs} if num_sky_blocks >= 2 else None
     blocks, b_pieces = [], []
     n_obs = n_entries = 0
+    raw, raw_f32 = None, True                     # rhs_dir: the batches' right-hand sides on disk, all float32-exact
+    if rhs_dir is not None:
+        os.makedirs(rhs_dir, exist_ok=True)
+        raw = tempfile.TemporaryFile(dir=rhs_dir)
 
     def fold(r):
         """One batch, in batch order: its moments added to the pixel state, its observations kept as a block;
@@ -482,7 +493,13 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
                     r = pending.pop(next_id)
                     next_id += 1
                     if r is not None:
-                        b_pieces.append(fold(r))
+                        piece = fold(r)
+                        if raw is None:
+                            b_pieces.append(piece)
+                        else:
+                            raw_f32 = raw_f32 and _float32_exact(piece)
+                            np.asarray(piece, dtype=np.float64).tofile(raw)
+                        del piece
     finally:
         for shm in shm_objects:
             shm.close()
@@ -531,11 +548,19 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     # copied in one at a time and each released once copied (never the pieces and the whole at once).
     pieces = b_pieces + tail_b
     del b_pieces, tail_b
-    can_f32 = all(p.dtype == np.float32 or p.size == 0 or np.array_equal(p, p.astype(np.float32).astype(np.float64))
-                  for p in pieces)
-    full_b = np.empty(sum(int(p.shape[0]) for p in pieces),
-                      dtype=np.float32 if can_f32 else np.result_type(*[p.dtype for p in pieces]))
-    pos = 0
+    can_f32 = all(_float32_exact(p) for p in pieces) and raw_f32
+    n_b = sum(int(p.shape[0]) for p in pieces) + (n_obs if raw is not None else 0)
+    dt = np.float32 if can_f32 else (np.float64 if raw is not None else np.result_type(*[p.dtype for p in pieces]))
+    if raw is None:
+        full_b = np.empty(n_b, dtype=dt)
+        pos = 0
+    else:                                         # the data rows' part is placed by the regrouping, from the disk
+        raw.flush()
+        src = np.memmap(raw, dtype=np.float64, mode='r', shape=(n_obs,))
+        mapped = tempfile.TemporaryFile(dir=rhs_dir)
+        mapped.truncate(n_b * np.dtype(dt).itemsize)
+        full_b = np.memmap(mapped, dtype=dt, mode='r+', shape=(n_b,))
+        pos = n_obs
     while pieces:
         p = pieces.pop(0)
         full_b[pos:pos + p.shape[0]] = p
@@ -544,24 +569,14 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
 
     if row_order == 'sky':
         entries = sum(blk.nnz for blk in blocks)
-        if rhs_dir is None:
+        if raw is None:
             blocks, b_data = by_sky_range(blocks, full_b[:n_obs], num_sky, gbase, threads=max_workers)
             full_b[:n_obs] = b_data
             del b_data
         else:
-            from .spill import ParkedVector
-            parked = ParkedVector(full_b[:n_obs], rhs_dir, label='the right-hand side (while the rows are regrouped)')
-            if not parked.available:
-                raise RuntimeError(f"rhs_on_disk: the right-hand side could not be parked ({parked.reason})")
-            tail_values, dt = full_b[n_obs:].copy(), full_b.dtype
-            del full_b
-            full_b = np.empty(n_obs + tail_values.shape[0], dtype=dt)        # filled as the rows are placed
-            try:
-                blocks, _ = by_sky_range(blocks, parked, num_sky, gbase, threads=max_workers, out=full_b[:n_obs])
-            finally:
-                parked.discard()
-            full_b[n_obs:] = tail_values
-            del tail_values
+            blocks, _ = by_sky_range(blocks, src, num_sky, gbase, threads=max_workers, out=full_b[:n_obs])
+            del src
+            raw.close()
         del gbase
     table = ObservationTable(blocks, tail, n_active, model, threads=max_workers, functions=functions,
                              row_order=row_order, entries=entries if row_order == 'sky' else None)

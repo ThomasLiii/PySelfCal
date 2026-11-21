@@ -1224,9 +1224,10 @@ def by_sky_range(blocks, b, num_sky, base, threads=1, out=None):
     base per offset map of every frame of the solve. Each field is placed by ``threads`` threads, each over its own
     ranges and every row in order, so the result does not depend on the thread count; the rows' frames are placed
     first and each range's frames read from them, and the old blocks' arrays of a field are released once it is
-    placed (the extra memory at any time: one field's array, 4 bytes per row, and one counter per pixel). ``b``: an
-    array, or a copy on disk read a block at a time (:class:`~selfcal.core.spill.ParkedVector`: then the right-hand
-    side is in memory once, in the new order, never twice; into ``out`` when given)."""
+    placed (the extra memory at any time: one field's array, 4 bytes per row, and one counter per pixel). ``out``:
+    the array to place ``b`` in, in the new order and ``out``'s dtype; ``b`` is then read a block at a time and may be
+    a copy on disk (a memory map, :class:`~selfcal.core.spill.ParkedVector`), so with ``out`` mapped from disk as well
+    the right-hand side is never in memory."""
     require_numba()
     t0 = time.perf_counter()
     blocks = list(blocks)
@@ -1292,22 +1293,23 @@ def by_sky_range(blocks, b, num_sky, base, threads=1, out=None):
     Wt = place(np.float32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.w, rng, nxt, lo, hi, dst))
     for blk in blocks:
         blk.w = None
-    if isinstance(b, np.ndarray):
+    if out is None:
         bsrc = b
         B = place(bsrc.dtype, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, bsrc[offsets[bi]:offsets[bi + 1]],
                                                                                 rng, nxt, lo, hi, dst))
         del bsrc
-    else:                                     # a copy on disk: each block's values read once, placed by the threads
-        B = np.empty(m, dtype=b.dtype) if out is None else out
+    else:                                     # each block's values read once (in out's dtype), placed by the threads
+        B = out
+        dst = out.view(np.ndarray)
         nxt = rstart[:-1].copy()
         with ThreadPoolExecutor(max_workers=T) as ex:
             for bi, blk in enumerate(blocks):
-                seg = np.asarray(b[int(offsets[bi]):int(offsets[bi + 1])])
+                seg = np.asarray(b[int(offsets[bi]):int(offsets[bi + 1])], dtype=out.dtype)
 
                 def work(t, blk=blk, seg=seg):
                     g_lo, g_hi = int(gcut[t]), int(gcut[t + 1])
                     if g_hi > g_lo:
-                        _place_by_range(blk.sky, seg, rng, nxt, g_lo, g_hi, B)
+                        _place_by_range(blk.sky, seg, rng, nxt, g_lo, g_hi, dst)
                 list(ex.map(work, range(T)))
                 del seg
     Sk = place(np.int32, lambda bi, blk, nxt, lo, hi, dst: _place_by_range(blk.sky, blk.sky, rng, nxt, lo, hi, dst))
