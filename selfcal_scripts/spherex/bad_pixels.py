@@ -10,7 +10,10 @@ The list of a detector, ``data/bad_pixels_d<detector>.json``, holds those positi
 2040 x 2040 detector, with the rule that selected them and the counts behind it. The Detector 4 list was measured
 on 2026-11-13 by a census of the 17,647 reprojected frames of the NEP 2026W17 field: the positions more than 50 sigma
 from their frame's median in more than 1 % of the frames that read them and in at least 5 frames, or below -1 MJy/sr in
-at least 5 frames (4,464 positions). A floor on the stored value (-1 MJy/sr in the recipes) catches the impossible
+at least 5 frames (4,464 positions), counting the observations with no flag but the source-mask bit (those a fit with
+``Fit(ignore_flags=[21])`` reads). The Detector 6 list applies the same rule to the 16,990 reprojected frames of the NEP
+2026W17 D6 field, counting the observations with no flag at all (those a fit with ``Fit(ignore_flags=[])`` reads, as
+``pixels_final`` does): 1,997 positions, holding 0.027 % of those observations (2026-11-29). A floor on the stored value (-1 MJy/sr in the recipes) catches the impossible
 values of positions that show them in fewer frames than the list requires.
 
     from selfcal_scripts.spherex import bad_pixels
