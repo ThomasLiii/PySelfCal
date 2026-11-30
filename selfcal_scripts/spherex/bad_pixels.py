@@ -7,17 +7,20 @@ reads source-flagged pixels (``Fit(ignore_flags=[21])``) then lets each such pix
 observations of its frame and subchannel, and the frame's offsets tilt along the band.
 
 The list of a detector, ``data/bad_pixels_d<detector>.json``, holds those positions as ``(x, y)`` pairs on the
-2040 x 2040 detector, with the rule that selected them and the counts behind it. The Detector 4 list was measured
-on 2026-11-13 by a census of the 17,647 reprojected frames of the NEP 2026W17 field: the positions more than 50 sigma
-from their frame's median in more than 1 % of the frames that read them and in at least 5 frames, or below -1 MJy/sr in
-at least 5 frames (4,464 positions), counting the observations with no flag but the source-mask bit (those a fit with
-``Fit(ignore_flags=[21])`` reads). The Detector 6 list applies the same rule to the 16,990 reprojected frames of the NEP
-2026W17 D6 field, counting the observations with no flag at all (those a fit with ``Fit(ignore_flags=[])`` reads, as
-``pixels_final`` does): 1,997 positions, holding 0.027 % of those observations (2026-11-29). The lists of Detectors 1,
-2, 3 and 5 apply the same rule to the same observations of their NEP 2026W17 fields (17,748, 17,907, 17,681 and
-17,276 frames): 262, 25, 2 and 350 positions, holding 0.0011 %, 0.0001 %, 0.00001 % and 0.0049 % of those
-observations (2026-11-29). A floor on the stored value (-1 MJy/sr in the recipes) catches the impossible values of
-positions that show them in fewer frames than the list requires.
+2040 x 2040 detector, with the rule that selected them and the counts behind it. Every list applies one rule to a
+census of all the reprojected frames of the detector's NEP 2026W17 field: a position is listed when it is more than 50
+sigma (the frame's variance layer) from its frame's median in more than 1 % of the frames that read it and in at least
+5 frames, or below -1 MJy/sr in at least 5 frames. The census counts the observations with no flag at all (those a fit
+with ``Fit(ignore_flags=[])`` reads, as ``pixels_final`` does), each at the detector pixel its position rounds to. The
+lists of Detectors 1 to 6 (2026-11-29), from 17,748, 17,907, 17,681, 17,647, 17,276 and 16,990 frames, hold 262, 25, 2,
+1,285, 350 and 1,997 positions, which carry 0.0011 %, 0.0001 %, 0.00001 %, 0.019 %, 0.0049 % and 0.027 % of those
+observations. A floor on the stored value (-1 MJy/sr in the recipes) catches the impossible values of positions that
+show them in fewer frames than the list requires, and of the source-flagged observations that the census does not count.
+
+The Detector 4 list of 2026-11-13 applied the same rule to the observations with no flag but the source-mask bit (those
+a fit with ``Fit(ignore_flags=[21])`` reads) and held 4,464 positions. The 3,190 of them that the present list leaves
+out deviate only in source-flagged observations, all of them above the frame's median. The products solved with that
+list record its positions in their sidecars.
 
     from selfcal_scripts.spherex import bad_pixels
 
