@@ -18,9 +18,11 @@ observations. A floor on the stored value (-1 MJy/sr in the recipes) catches the
 show them in fewer frames than the list requires, and of the source-flagged observations that the census does not count.
 
 The Detector 4 list of 2026-11-13 applied the same rule to the observations with no flag but the source-mask bit (those
-a fit with ``Fit(ignore_flags=[21])`` reads) and held 4,464 positions. The 3,190 of them that the present list leaves
-out deviate only in source-flagged observations, all of them above the frame's median. The products solved with that
-list record its positions in their sidecars.
+a fit with ``Fit(ignore_flags=[21])`` reads) and held 4,464 positions. Of the 3,190 that the present list leaves out,
+3,017 deviate in no observation without a flag, 98 in 1 to 4 frames and 75 in 5 frames or more but in at most 1 % of the
+frames that read them; 115 read below -1 MJy/sr without a flag in 1 to 4 frames. With the source-flagged observations
+counted, 116 of the 3,190 read below -1 MJy/sr in 5 frames or more. The products solved with that list record its
+positions in their sidecars.
 
     from selfcal_scripts.spherex import bad_pixels
 
