@@ -1101,9 +1101,16 @@ def _in_float64(op):
     from the operator's promoted product, ``A^T y`` from its float64 transpose product (``rmatvec_promoted``, the
     threaded scatter where the operator has one, else its own in the promoted dtype). Declared float64, so the
     solver's residual and the operators wrapped around it (the column constraints, the deflation) work in float64.
-    CGLS's products with ``vectors='float64'``."""
+    CGLS's products with ``vectors='float64'``. An operator without a float64 transpose product of its own forms
+    ``A^T y`` in its ``rmatvec``, which for the stored block storages is one thread per column range: a warning says
+    so, and names the storage that has the threaded one (``sc.Compute(matrix='compact')``)."""
     m, n = op.shape
-    transpose = getattr(op, 'rmatvec_promoted', None) or op.rmatvec
+    transpose = getattr(op, 'rmatvec_promoted', None)
+    if transpose is None:
+        logger.warning("products in float64: this matrix storage has no threaded float64 transpose product, so A^T y "
+                       "runs in its rmatvec (on the stored block storages, one thread per column range); the "
+                       "observation table (sc.Compute(matrix='compact')) has a threaded one")
+        transpose = op.rmatvec
 
     def matvec(x):
         return op.matvec(np.asarray(x, dtype=np.float64))
