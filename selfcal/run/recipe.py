@@ -534,8 +534,14 @@ class Fit(Config):
     converges; CGLS carries its residual as a vector it recomputes from the data every 50 iterations and
     takes steps that vanish with the gradient, so a converged CGLS solve stays put however many
     iterations follow, where LSQR in float32 drifts. CGLS has no estimate of the condition number
-    (``conlim`` and the ``"condition"`` test never stop it). With ``vectors="float64"``, LSQR and LSMR
-    keep float64 vectors on a float32 matrix, with the products computed in float64 (slower). Every solve is recorded: in the cal file's ``solve`` group, in the
+    (``conlim`` and the ``"condition"`` test never stop it). With ``vectors="float64"`` every vector of the
+    solver is float64 on a float32 matrix, and so are the products, computed from the matrix's float32 entries
+    (slower): LSQR's and LSMR's vectors; CGLS's residual (one value per observation, which None keeps in the
+    products' precision), its starting residual and its recomputation, and the deflation's stored vectors (whose
+    arithmetic is float64 either way); the solve's record then says ``products: float64``. A float32 matrix keeps
+    the system's exact freedoms (gauges) only to its entries' rounding: float32 products cannot resolve that
+    rounding and leave the solution's part along them at zero, float64 products can, so a long solve with them may
+    move along those freedoms. Every solve is recorded: in the cal file's ``solve`` group, in the
     action's record, and its history per iteration in ``<field>/records/<cal stem>_history.npz``
     (:mod:`selfcal.core.solve_record`). ``clip``: an
     outlier clip (None, the default: no clip; a sigma or a :class:`Clip`). ``use_mask``: drop pixels flagged in the
