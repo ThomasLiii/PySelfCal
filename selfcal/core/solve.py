@@ -1096,6 +1096,36 @@ def _residual_part(b, ax, squares, _key, start, stop):
     return b2, r2
 
 
+def _in_float64(op):
+    """``op`` (a matrix of float32 entries) as an operator of float64 products: the input taken in float64, ``A x``
+    from the operator's promoted product, ``A^T y`` from its float64 transpose product (``rmatvec_promoted``, the
+    threaded scatter where the operator has one, else its own in the promoted dtype). Declared float64, so the
+    solver's residual and the operators wrapped around it (the column constraints, the deflation) work in float64.
+    CGLS's products with ``vectors='float64'``. An operator without a float64 transpose product of its own forms
+    ``A^T y`` in its ``rmatvec``, which for the stored block storages is one thread per column range: a warning says
+    so, and names the storage that has the threaded one (``sc.Compute(matrix='compact')``)."""
+    m, n = op.shape
+    transpose = getattr(op, 'rmatvec_promoted', None)
+    if transpose is None:
+        logger.warning("products in float64: this matrix storage has no threaded float64 transpose product, so A^T y "
+                       "runs in its rmatvec (on the stored block storages, one thread per column range); the "
+                       "observation table (sc.Compute(matrix='compact')) has a threaded one")
+        transpose = op.rmatvec
+
+    def matvec(x):
+        return op.matvec(np.asarray(x, dtype=np.float64))
+
+    def rmatvec(y):
+        return transpose(np.asarray(y, dtype=np.float64))
+
+    wrapped = LinearOperator((m, n), matvec=matvec, rmatvec=rmatvec, dtype=np.float64)
+    wrapped.rmatvec_promoted = rmatvec
+    normal = getattr(op, 'normal_product', None)
+    if normal is not None:
+        wrapped.normal_product = lambda x: normal(np.asarray(x, dtype=np.float64))
+    return wrapped
+
+
 def _first_block_sums(op, squares, n_first, data_rows):
     """The rows' squared residuals ``squares`` summed per column of the operator's first ``n_first`` columns: each of
     the first ``data_rows`` rows adds its square to the columns it has entries in, in proportion to those entries (a row
@@ -1187,7 +1217,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         the products' precision), LSQR and LSMR the precision of the products (``use_float32``),
         as before. The solution is returned in the products' precision either way. ``'float64'`` with ``use_float32``: LSQR and LSMR keep ``b`` and their
         vectors in float64 and the products are computed in float64 from the float32 matrix
-        (upcast piece by piece in each product: slower). ``'float32'`` needs ``use_float32``.
+        (upcast piece by piece in each product: slower); CGLS keeps its residual in float64 as well,
+        and so its products (and the deflation's stored vectors). ``'float32'`` needs ``use_float32``.
     gradient : {'recomputed', 'recurrence'}, optional
         How CGLS has each iteration's gradient (:func:`~selfcal.core.cgls.cgls`): from the residual
         by a transpose product, or carried along from the transpose product of the matvec's own
@@ -1320,7 +1351,12 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
     vdt = (np.float32 if vectors == 'float32' else np.float64 if vectors == 'float64'
            else np.float64 if solver == 'cgls' else None)
     keep64 = vdt is np.float64 and use_float32                   # float64 vectors on a float32 matrix
-    promote = keep64 and solver != 'cgls'                        # LSQR / LSMR: the products in float64 too
+    # CGLS with vectors='float64' asked for: every vector in float64, the residual it carries (one value per row)
+    # included, and so the products, computed in float64 from the float32 matrix (the operator declares float64,
+    # _in_float64): what the setting gives LSQR and LSMR. Without it CGLS keeps its residual and its products in the
+    # matrix's precision, as before.
+    products64 = solver == 'cgls' and vectors == 'float64' and use_float32
+    promote = keep64 and (solver != 'cgls' or products64)        # the products in float64 too
     if (stop is not None or monitor is not None) and isinstance(A, coo_matrix):
         raise ValueError("monitors and stop rules need the CSR or block system setup_lsqr builds; the COO path's "
                          "LSQR (scipy's) has no iteration hook")
@@ -1384,6 +1420,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                 _b_in = b
                 b = _b_in.astype(np.float32)
                 del _b_in
+            elif products64 and b.dtype != np.float64:     # its float64 residual starts from b (exact upcast), and
+                b = b.astype(np.float64)                   # the deflation's shift of b is kept in float64
             if x0_compressed is not None and not keep64:
                 x0_compressed = x0_compressed.astype(np.float32)
 
@@ -1689,6 +1727,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
             nonlocal defl, proj
             shift_kept = None
             responses = None                                # Deflate(direct=False): the setup that made the constraints
+            if products64:
+                op = _in_float64(op if hasattr(op, 'matvec') else aslinearoperator(op))
             op0 = op if hasattr(op, 'matvec') else aslinearoperator(op)
             if deflate is not None:
                 # The deflation first: with Deflate(exclude=) its setup adds the degenerate directions' sky shapes to
@@ -1696,7 +1736,7 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                 t0 = time.perf_counter()
                 defl = Deflation(storage, _b_owned[0], scale=M, active_mask=active_mask, ref_shape=ref_shape,
                                  sky_names=sky_names, settings=deflate, threads=n_threads, projector=proj,
-                                 signatures=sig, held=held_s)
+                                 signatures=sig, held=held_s, products=np.float64 if products64 else None)
                 if defl.projector is not proj:
                     proj = defl.projector
                     logger.info(f"Column constraints with the deflation's additions: {proj}")
@@ -1744,6 +1784,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                 if defl is not None:
                     result = (_as_solution(result[0], exact=True),) + tuple(result[1:])
                 record = _finish(op.matvec if hasattr(op, 'matvec') else op.dot, result, t_solve, op0)
+                if products64:
+                    record.products = 'float64'
                 if responses is not None:
                     record.deflation = responses.summary_json()
                     record.deflation_s = responses.setup_s
@@ -1801,7 +1843,7 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         del result, A_csr
         if proj is not None:
             proj.apply(x_solver)
-        if use_float32 and x_solver.dtype != np.float32:
+        if use_float32 and not products64 and x_solver.dtype != np.float32:
             # The solution in the products' precision, whatever the solver's vectors (the cal's dtype).
             x_solver = x_solver.astype(np.float32)
         if precondition:

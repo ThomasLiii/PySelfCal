@@ -1006,7 +1006,8 @@ class Deflation:
     system: None when every column is), ``ref_shape`` and ``sky_names`` (the sky terms: the first
     ``len(sky_names) * h * w`` columns of the full layout, one grid each), and ``settings`` (with
     ``order``, ``basis``, ``terms`` and ``storage``, a :class:`~selfcal.run.recipe.Deflate`). ``threads``: of
-    the projections.
+    the projections. ``products``: the solver's products' precision when it differs from the matrix's (float64
+    products of a float32 matrix; None: the matrix's), which sets the stored vectors' precision.
 
     Then :meth:`start` (the part in the space, from ``b``: the right-hand side and the start the
     solver gets), :meth:`operator` (the solver's operator), :meth:`full` (an iterate as the
@@ -1018,7 +1019,7 @@ class Deflation:
     column constraints (:attr:`projector`) and the summary, and none of the solve's methods apply."""
 
     def __init__(self, storage, b, *, scale, active_mask, ref_shape, sky_names, settings, threads=1,
-                 projector=None, signatures=None, held=None):
+                 projector=None, signatures=None, held=None, products=None):
         t0 = time.perf_counter()
         self.settings = settings
         self.direct = bool(getattr(settings, 'direct', True))    # False: the offset responses alone (no V, no W)
@@ -1601,7 +1602,7 @@ class Deflation:
         # arithmetic stays float64 and the rounding is that of the products: a converged float32 solve stays as
         # put as with float64 storage, measured), in float64 otherwise (float32 storage then lets a converged
         # solve drift).
-        pdt = np.dtype(storage.dtype)
+        pdt = np.dtype(storage.dtype if products is None else products)    # the solver's products' precision
         want = getattr(settings, 'storage', None)
         if want == 'float32' and pdt != np.float32:
             raise ValueError("Deflate(storage='float32') needs float32 products (Fit(float32=True)): with float64 "

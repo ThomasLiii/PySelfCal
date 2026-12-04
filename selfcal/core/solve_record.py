@@ -46,7 +46,7 @@ VOLATILE = ('wall_s', 'deflation_s')
 #: The values of a record present only when set (a saved history, the system solved, a start, the
 #: stop rules).
 OPTIONAL = ('history_file', 'system', 'system_identity', 'start_from', 'start_identity', 'stop_rule',
-            'stop_iteration', 'stop_values', 'stop_policy', 'solver_tests', 'deflation', 'deflation_s')
+            'stop_iteration', 'stop_values', 'stop_policy', 'solver_tests', 'deflation', 'deflation_s', 'products')
 
 #: The values held as JSON text in the cal's attributes, decoded in the action's record.
 JSON_VALUES = ('stop_values', 'stop_policy', 'deflation')
@@ -189,6 +189,7 @@ class SolveRecord:
     solver_tests: str | None = None
     deflation: str | None = None
     deflation_s: float | None = None
+    products: str | None = None
     watch: object = field(default=None, repr=False)
 
     @classmethod

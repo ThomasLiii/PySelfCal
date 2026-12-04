@@ -5,8 +5,8 @@ CGLS takes the same products as LSQR and reaches the same least-squares solution
 recomputes it from the data every 50 iterations, and its steps vanish with the gradient, so a converged
 solve stays put however many iterations follow. It takes every hook of the other solvers (history,
 snapshots, monitors and stop rules, warm start, deflation, damping) and the same stopping tests on the same
-quantities. ``vectors="float64"`` gives LSQR and LSMR float64 vectors on a float32 matrix; the default keeps
-each method's precision, so LSQR runs are unchanged. Through the API: CGLS is the default method, LSQR
+quantities. ``vectors="float64"`` gives every solver float64 vectors on a float32 matrix, and so float64
+products (CGLS: its residual too); the default keeps each method's precision, so earlier runs are unchanged. Through the API: CGLS is the default method, LSQR
 products keep their fingerprint when the method is named, and the solve record says which method ran.
 """
 import json
@@ -204,6 +204,33 @@ def test_vector_precision():
         assert _rel(x.astype(np.float64), x_star) < 1e-3
     with pytest.raises(ValueError, match="vectors='float32'"):
         _solve(CHUNK, solver='lsqr', iter_lim=5, float32=False, vectors='float32')
+
+
+def test_float64_products(capsys):
+    """vectors='float64' with CGLS on a float32 matrix: the residual and the products in float64 (the log and the
+    record say so), with and without a deflation (its stored vectors then float64): the solve reaches the
+    least-squares minimum of the stored system, the matrix of float32 entries, as a float64 solve of that matrix
+    does, and returns the solution in float64. The default keeps the products in float32, stops above that minimum
+    and records nothing."""
+    A, b, npix, grid = CHUNK
+    rounded = A.copy()
+    rounded.data = rounded.data.astype(np.float32).astype(np.float64)
+    x_ref, rec_ref = _solve((rounded, b, npix, grid), iter_lim=1000)
+    for deflate in (None, sc.Deflate(3, basis='polynomial')):
+        capsys.readouterr()
+        x, rec = _solve(CHUNK, iter_lim=1000, float32=True, vectors='float64', deflate=deflate)
+        assert 'products in float64, vectors in float64' in capsys.readouterr().out
+        assert rec.products == 'float64' and rec.attrs()['products'] == 'float64'
+        if deflate is not None:
+            assert json.loads(rec.deflation)['storage'] == 'float64'
+        assert x.dtype == np.float64 and abs(rec.true_residual / rec_ref.true_residual - 1) < 1e-7
+    capsys.readouterr()
+    x, rec = _solve(CHUNK, iter_lim=1000, float32=True)
+    assert 'products in float32, vectors in float64' in capsys.readouterr().out
+    assert x.dtype == np.float32 and rec.products is None and 'products' not in rec.attrs()
+    # float32 products stop at the rounding floor above the stored system's minimum (its exact gauges, broken by
+    # the entries' rounding, are fitted only in float64: see the docstring of Fit)
+    assert rec.true_residual > rec_ref.true_residual * (1 + 1e-5)
 
 
 def test_the_settings():
