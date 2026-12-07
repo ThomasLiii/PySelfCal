@@ -32,7 +32,7 @@ def weighted_pixels(ctx):
 
 
 def frame_observations(ctx, index, variables, pixels=None, oversample_factor=1, det_shape=None,
-                       frame_row=None):
+                       frame_row=None, detector_maps=None):
     """The data variables of a frame's subframe pixels outside the solve.
 
     ``ctx``: the frame hook's :class:`~selfcal.core.subframe.FrameContext`;
@@ -40,6 +40,9 @@ def frame_observations(ctx, index, variables, pixels=None, oversample_factor=1, 
     ``frame_row``: its position in ``variables``' frame values (default
     ``index``); ``variables``: a
     :class:`~selfcal.models.variables.VariableSet` (None: built-ins only).
+    ``detector_maps``: ``{key: detector-grid array}``, the instrument's detector maps to sample as
+    well (under their keys in ``geom.aux``: the names model functions are resolved to), next to
+    ``variables``' own; a name both give is ``variables``'.
     ``pixels`` defaults to every subframe pixel with a detector position.
     Returns ``(obs, interp)``: the lazy variables and the bilinear matrix
     (rows = the pixels) onto the detector grid of shape ``det_shape``.
@@ -58,6 +61,9 @@ def frame_observations(ctx, index, variables, pixels=None, oversample_factor=1, 
         interp = make_linear_interp_matrix(coords_yx, input_shape=tuple(det_shape))
         if variables is not None:
             for k, dmap in variables.detector.items():
+                det[k] = np.asarray(interp @ np.asarray(dmap, dtype=np.float64).ravel())
+        for k, dmap in (detector_maps or {}).items():
+            if k not in det:
                 det[k] = np.asarray(interp @ np.asarray(dmap, dtype=np.float64).ravel())
     layers = {}
     if variables is not None and variables.layers:

@@ -53,13 +53,19 @@ class OffsetModelSubtractor:
     -- exactly the offset rows of the solve's design matrix times the solved values, whatever the
     terms are. Frames in none of the cals pass through unchanged. A cal of the older layout with a
     separate per-frame scalar is refused (:meth:`~selfcal.io.calfile.CalFile.check_offsets_complete`).
+    ``detector_maps``: the instrument's detector maps ``{key: array}`` (``geom.aux``), of which those the
+    terms' functions read (the wavelength, say) are sampled at the observations, as the solve's rows
+    read them.
     """
 
-    def __init__(self, cal_paths, terms, variables=None, oversample_factor=1, frame_names=None):
+    def __init__(self, cal_paths, terms, variables=None, oversample_factor=1, frame_names=None,
+                 detector_maps=None):
         if isinstance(cal_paths, (str, bytes, os.PathLike)):
             cal_paths = [cal_paths]
         self.terms = [(int(m), b, np.asarray(cm)) for m, b, cm in terms]
         self.variables = variables
+        read = {v for _, b, _ in self.terms if b is not None for v in b.variables}
+        self.detector_maps = {k: v for k, v in (detector_maps or {}).items() if k in read} or None
         self.oversample_factor = oversample_factor
         self.rows, self.index = {}, {}
         names = []
@@ -90,7 +96,8 @@ class OffsetModelSubtractor:
         pixels = weighted_pixels(ctx)
         for shape in shapes:
             obs, interp = frame_observations(ctx, i, self.variables, pixels=pixels, oversample_factor=self.oversample_factor,
-                                             det_shape=shape, frame_row=self.var_index.get(name, i))
+                                             det_shape=shape, frame_row=self.var_index.get(name, i),
+                                             detector_maps=self.detector_maps)
             if obs.n == 0:
                 continue
             total = np.zeros(obs.n, dtype=np.float64)
