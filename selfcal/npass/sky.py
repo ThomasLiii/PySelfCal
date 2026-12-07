@@ -338,8 +338,8 @@ def sky_monitors(cal_path, prev_cal_path=None, fisher_min=10.0):
                 d = {"median": float(np.median(m[ok])) if ok.any() else None,
                      "frac_positive": float(np.mean(m[ok] > 0)) if ok.any() else None,
                      "n_px": int(ok.sum())}
-                if prev is not None and j < len(pnames):
-                    pm = _sky_block(prev, pnames[j], j)
+                if prev is not None and n in pnames:          # the same term (another model may order them otherwise)
+                    pm = _sky_block(prev, n, pnames.index(n))
                     both = ok & np.isfinite(pm)
                     d["step_rms"] = float(np.sqrt(np.mean((m[both] - pm[both]) ** 2))) if both.any() else None
                 out[n] = d
