@@ -406,3 +406,39 @@ def test_npass_given_init(toy):
         run('tiled', model, given, tiles=sc.Tiles(grid=(1, 2)))
     with pytest.raises(sc.ConfigError):
         sc.Passes(2, order='sky_first', init=init, init_ignore_flags=())
+
+
+def declared_wavelength(geometry):
+    """The toy wavelength map as a detector map the model declares (the instrument's own is ``wavelength``)."""
+    return toy_wavelength()
+
+
+def test_npass_sky_pass_instrument_map_in_offsets(toy):
+    """A SKY pass subtracts offset terms whose functions read an instrument detector map (the wavelength, resolved
+    to the instrument's key): the same as when they read an identical map the model declares. Both SKY passes
+    subtract the offsets of one cal (``Passes(init=...)``), so their skies must agree to the byte."""
+    root, _ = toy
+    field_dir = os.path.join(root, 'out', 'toy')
+    cal_dir = os.path.join(field_dir, 'calibration')
+    field = sc.Field(field_dir, ToySpectrograph(), PIX)
+
+    def model(of, variables):
+        poly = sc.Offsets('poly', on='column', n=2,
+                          basis=sc.Function(band_shapes, of=of, degree=2, lo=1.0, hi=1.5))
+        return sc.Model(sky=[sc.Sky(), _line()], offsets=[poly, sc.Offsets('scalar', on='detector')],
+                        variables=variables)
+
+    def run(name, m, passes):
+        return field.calibrate(sc.Recipe(m, fit=FIT, coadd=None, numerics=NUMERICS, name=name), jobs=sc.Job('All'),
+                               passes=passes, compute=sc.Compute(os.path.join(root, f'scratch_wl_{name}'), workers=2,
+                                                                 stage=None))
+
+    run('wl_declared', model('wl', {'wl': sc.DetectorMap(declared_wavelength)}), sc.Passes(2, order='sky_first'))
+    init = os.path.join(cal_dir, f'cal_{TAG}_All_wl_declared.h5')
+    run('wl_instrument', model('wavelength', {}), sc.Passes(2, order='sky_first', init=init))
+    groups = ('sky', 'sky_coverage', 'sky_fisher')
+    want = _datasets(os.path.join(cal_dir, f'cal_{TAG}_All_wl_declared_pass2sky.h5'), groups)
+    got = _datasets(os.path.join(cal_dir, f'cal_{TAG}_All_wl_instrument_pass2sky.h5'), groups)
+    assert sorted(got) == sorted(want) and want
+    for k in want:
+        assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k], equal_nan=True), k
