@@ -9,6 +9,7 @@ checks a solve every ``m`` iterations (:mod:`selfcal.core.monitor`).
 """
 from __future__ import annotations
 
+import os
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Literal
 
@@ -102,7 +103,14 @@ class Passes(Config):
     first pass ignores (None: the fit's, ``Fit(ignore_flags=)``, which the SKY and OFFSET passes always
     read): with ``Passes(2, order="sky_first", init_ignore_flags=())`` and ``Fit(ignore_flags=(b,))`` the
     joint solve fits the offsets on the pixels without any flag and the SKY pass makes the sky from those
-    and the ones flagged with bit ``b`` alone. A SKY pass applies the fit's coverage floor
+    and the ones flagged with bit ``b`` alone. ``init``: a cal file taken as the first pass instead of
+    solving one: the later passes start from its offsets, and its frames, read from the run's frame
+    directory (``frames=<directory>``), are theirs. Its sky terms need not be the recipe's (a SKY pass
+    solves the recipe's sky terms given the offsets), but its offsets must be the recipe's offset terms:
+    the plan checks that it holds one per frame for each term, over the same chunk map and functions,
+    and that its frames are in the frame directory. The run has one job and no tiles, and the first
+    pass's own settings (``init_clip``, ``init_ignore_flags``) are refused with it; the pass products
+    record the cal's identity and the recipe. A SKY pass applies the fit's coverage floor
     (``Fit(min_observations=)``) to its own observations of each pixel and weighs every observation with the model's
     observation weight (``Model(weight=)``), as the joint solve does; a prior on a sky term is refused with a SKY
     pass, whose per-pixel sums cannot hold it. ``stop_tol``: stop early once the sky changes
@@ -122,10 +130,21 @@ class Passes(Config):
     keep_moments: bool = False
     ends_on_offset: bool = False
     init_ignore_flags: tuple[int, ...] | None = added(None, since='2026-11')
+    init: str | None = added(None, since='2026-12')
 
     def _validate(self):
         if self.n < 1:
             raise ConfigError(f"Passes(n={self.n}): at least 1")
+        if self.init is not None:
+            if not isinstance(self.init, (str, os.PathLike)):
+                raise ConfigError(f"Passes(init=...): the path of a cal file; got {self.init!r}")
+            if self.n < 2:
+                raise ConfigError("Passes(n=1, init=...): the first pass is the given cal, so one pass solves "
+                                  "nothing; n=2 or more")
+            if self.init_clip is not None or self.init_ignore_flags is not None:
+                raise ConfigError("Passes(init=...): the first pass is the given cal, not solved; init_clip= and "
+                                  "init_ignore_flags= set a first pass that is solved")
+            object.__setattr__(self, 'init', os.path.abspath(os.fspath(self.init)))
         object.__setattr__(self, 'init_clip', as_clip(self.init_clip, 'Passes(init_clip=...)'))
         object.__setattr__(self, 'sky_clip', as_clip(self.sky_clip, 'Passes(sky_clip=...)'))
         if self.init_ignore_flags is not None:

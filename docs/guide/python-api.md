@@ -347,6 +347,15 @@ flag and the SKY pass those and the ones flagged with bit 21 alone. An offset te
 clip nothing unless given a clip (`sky_clip=`, `sc.Refit(clip=)`: a sigma or an `sc.Clip`); the first
 pass has the fit's clip, or its own (`init_clip=`).
 
+The first pass can also be an existing cal instead of a solve: `sc.Passes(2, order="sky_first",
+init="cal_....h5")` makes the sky of the recipe's sky terms given that cal's offsets, on that cal's
+frames, read in place from `frames=<directory>`. The recipe's sky model may differ from the one the cal was
+solved with (a sky term added, for example), but its offset terms must be the ones the cal holds; the
+plan checks the offsets (one row per frame of each term, the same chunk maps) and that every frame of
+the cal is in the directory. A run with a given first pass has one job and no tiles, and takes no
+`init_clip=` or `init_ignore_flags=`. Its pass products record the cal's identity and the recipe, so
+either one changing makes them out of date.
+
 ### Results
 
 `field.calibrate(...)` returns a `sc.Result`: `result.cal_paths`, `result.mosaic_paths`,

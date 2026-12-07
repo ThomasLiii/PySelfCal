@@ -75,7 +75,8 @@ class PassesSpec:
     OFFSET passes' clip ``refit_clip`` (None: no clip), ``bright_cut`` and ``min_pixels`` (the OFFSET pass refits
     the model's own offset terms); ``stop_tol``, ``sky_merge`` and ``keep_moments`` as
     :class:`~selfcal.run.schedule.Passes` says; ``init_ignore_flags``: the data-quality bits the INIT ignores
-    (None: its clip's, else the fit's)."""
+    (None: its clip's, else the fit's); ``init``: a cal file taken as the INIT instead of solving one (None:
+    the INIT is solved)."""
     n: int
     order: str
     init_clip: PassClip | None
@@ -87,6 +88,7 @@ class PassesSpec:
     sky_merge: str
     keep_moments: bool
     init_ignore_flags: tuple[int, ...] | None = None
+    init: str | None = None
 
 
 @dataclass(frozen=True)

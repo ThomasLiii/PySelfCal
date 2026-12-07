@@ -324,12 +324,17 @@ def stitched_inputs(tile_fingerprints, line) -> dict:
     return {'kind': 'stitched', 'tiles': dict(sorted(tile_fingerprints.items())), 'line': bool(line)}
 
 
-def pass_inputs(init_fingerprint, passes, index, pass_type) -> dict:
-    """The inputs of the N-pass product of pass ``index`` (``"sky"`` or ``"off"``)."""
+def pass_inputs(init_fingerprint, passes, index, pass_type, recipe=None) -> dict:
+    """The inputs of the N-pass product of pass ``index`` (``"sky"`` or ``"off"``). ``recipe``: the recipe's
+    part of a cal's inputs, for a first pass given as a cal (``Passes(init=...)``), whose own inputs do not
+    hold this recipe."""
     settings = encode(passes)
-    for k in ('n', 'stop_tol', 'keep_moments', 'ends_on_offset', 'init_clip', 'init_ignore_flags'):
+    for k in ('n', 'stop_tol', 'keep_moments', 'ends_on_offset', 'init_clip', 'init_ignore_flags', 'init'):
         settings.pop(k, None)
-    return {'kind': 'pass', 'init': init_fingerprint, 'index': int(index), 'type': pass_type, 'passes': settings}
+    out = {'kind': 'pass', 'init': init_fingerprint, 'index': int(index), 'type': pass_type, 'passes': settings}
+    if recipe is not None:
+        out['recipe'] = recipe
+    return out
 
 
 def mosaic_inputs(field, recipe, job, cal_fingerprint, frames) -> dict:
@@ -433,7 +438,11 @@ class Book:
                                len(self.recipe.model.sky) > 1)
 
     def passed(self, job, index, pass_type):
-        return pass_inputs(self.fp_of(self.init_path[job.name]), self.passes, index, pass_type)
+        if self.passes.init is None:
+            return pass_inputs(self.fp_of(self.init_path[job.name]), self.passes, index, pass_type)
+        # A given first pass: its identity, and the recipe the passes solve (the cal's own inputs are another's).
+        recipe = {k: v for k, v in cal_inputs(self.field, self.recipe, job, ()).items() if k not in ('kind', 'frames')}
+        return pass_inputs(start_label(start_identity(self.passes.init)), self.passes, index, pass_type, recipe=recipe)
 
     # ---- the engine's callback ----------------------------------------------------------------------
     def __call__(self, kind, path, *, job, frames=None, tile=None, tiles=None, cal=None, frame_dir=None,
@@ -474,10 +483,11 @@ def expected_products(plan, book, frames) -> list:
         for job in ctx.jobs():
             if tiles is None:
                 elsewhere = plan.action == 'mosaic' and spec.cal_override
+                given = passes is not None and passes.init is not None     # the first pass is a given cal
                 cal = os.fspath(spec.cal_override) if elsewhere else ctx.cal_path(job)
-                if not elsewhere:
+                if not elsewhere and not given:
                     add(Product('cal', cal, job, lambda job=job, cal=cal: book.cal(job, frames, path=cal)))
-                init = cal
+                init = passes.init if given else cal
                 if plan.action == 'mosaic' or (recipe.coadd is not None and passes is None):
                     frame_dir = spec.frames.in_place or ctx.pipeline_config.reproj_dir
 

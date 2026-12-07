@@ -574,9 +574,18 @@ is therefore solved by alternating least squares with each half exact:
 
 | pass | type | solves | mechanism | tiles |
 | --- | --- | --- | --- | --- |
-| 1 | INIT | `S, O` jointly | the joint solve of a plain `calibrate` (tiled with `tiles=`) | yes (memory) |
+| 1 | INIT | `S, O` jointly | the joint solve of a plain `calibrate` (tiled with `tiles=`); or a given cal, not solved (`sc.Passes(init=)`) | yes (memory) |
 | SKY | SKY | `S` given `O` | the data minus every offset term of the model (`OffsetModelSubtractor`: the solve's chunk weights and functions) streamed into per-tile moment dumps (Σw², Σw²c_j, Σw²c_ic_j, Σw²v, Σw²c_jv; `setup_lsqr(moments_only=True)`, no matrix), summed, one per-pixel closed-form solve (`solve_pixels`) | no — exact full-field |
 | OFFSET | OFFSET | `O` given `S` | the model's rows (`setup_job`, as the INIT sets them up) on the data minus the one global sky (`SkySubtractor`), with no sky columns (`setup_lsqr(fixed_sky=True)`), reduced in the workers to each frame's normal equations (`setup_lsqr(reduce=normal_equations)`, no matrix) and every frame solved directly (`solve_frames`): the same rows and priors as the INIT's offset part, under the same hard constraints (`solve_frames(exclusions=)`); the tiles' solutions joined (`merge_offset_cals`) | no — exact full-field (the frames are independent) |
+
+A given first pass (`sc.Passes(init="<cal>")`, one job, no tiles, frames read in place from
+`frames=<directory>`) replaces the INIT by an existing cal: the passes take its offsets and its frames,
+and the recipe's sky terms may differ from the ones it was solved with (a SKY pass solves the recipe's).
+The plan checks that the cal holds the recipe's offset terms (one row per frame of each, over the same
+chunk map and functions) and that its frames are in the directory; the pass products record the cal's
+identity (`start_identity`: its sidecar's fingerprint, or the hash of its bytes) and the recipe's model,
+fit and numerics. With the cal of the same recipe's INIT, the SKY pass is the schedule's own
+(`tests/test_npass_toy.py::test_npass_given_init`).
 
 `n = 1` **is** the single solve (byte-equal; regression gate on a NEP production tile). Why not
 just the joint solve: it *semi-converges* — the offsets converge fast, the low-wavelength-diversity
