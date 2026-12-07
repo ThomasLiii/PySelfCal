@@ -58,6 +58,9 @@ class OffsetModelSubtractor:
     read them.
     """
 
+    #: the instrument's maps the terms' functions read (None: none; also for a hook made without ``__init__``)
+    detector_maps = None
+
     def __init__(self, cal_paths, terms, variables=None, oversample_factor=1, frame_names=None,
                  detector_maps=None):
         if isinstance(cal_paths, (str, bytes, os.PathLike)):
