@@ -731,7 +731,8 @@ scripts' `zodi_utils.load_cal_offsets` are its consumers. Schema varies by
   after the first when there are several
 - `sky_chi2` — `(ref_h, ref_w)` float32 — the chi-squared of the solution per sky pixel: the sum of the squared
   weighted residuals of the pixel's observations (those with an entry in the first sky term), 0 where it has
-  none. Made at the end of the solve (about one iteration's time), or by a SKY pass from its per-pixel sums;
+  none. Made at the end of the solve (about one iteration's time; a piece of rows at a time with
+  `sc.Numerics(row_vectors=False)`), or by a SKY pass from its per-pixel sums;
   absent with `sc.Fit(chi_squared=False)`, in snapshots, in a stitched cal (its tiles' cals hold it) and in
   cals made before it existed. With a model weight that is the inverse noise
   (`sc.Model(weight=sc.Variance(...))`) it is the pixel's chi-squared, and

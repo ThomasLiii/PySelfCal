@@ -772,7 +772,9 @@ same rows in another order, so the sums round differently; off by default, and r
 no vector of one value per observation after the build, for solves too large for them: the right-hand side stays on
 the scratch disk, `A p` and the residual are made a piece of rows at a time, and where the recurrence recomputes the
 gradient from its residual this form makes `b - A x` again, so an iteration costs about what the default's does; the
-iterates agree with the recurrence's to the rounding.
+iterates agree with the recurrence's to the rounding. The chi-squared per sky pixel (`sky_chi2`) is made a piece of
+rows at a time too. Refused with `sc.Fit(vectors='float64')` on float32 products, which makes the products in float64
+from a residual of one value per observation.
 
 ### The command line
 

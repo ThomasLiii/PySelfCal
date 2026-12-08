@@ -943,7 +943,11 @@ def _row_passes(table, pieces, ex, run, m_data, m, n, split, tail_bi):
       ``r = b``), the transpose product in float64 (``promoted``);
     - ``residual_norms(x, b, gradient=False) -> (|b - A x|^2, |b|^2, A^T r or None)``: the monitor's and the solve
       record's residual, and with ``gradient`` the transpose product of ``r`` rounded to the products' dtype (the
-      monitor's ``rmatvec``).
+      monitor's ``rmatvec``);
+    - ``first_block_sums(x, b, n_first, data_rows) -> sums``: the chi-squared per column of the first ``n_first``
+      columns, as :func:`_first_block_sums` makes it from the squared residuals of :func:`_true_residual` (the same
+      values in the products' dtype, the same transpose product), ``u = A e`` and the residual made a piece at a time;
+      the rows from ``data_rows`` on add nothing.
 
     ``b``: an array or a :class:`~selfcal.core.spill.ParkedVector`, read a piece at a time; ``x`` as the vector forms
     take it. Memory: a few pieces of :data:`_PASS_ROWS` rows per thread."""
@@ -1047,7 +1051,41 @@ def _row_passes(table, pieces, ex, run, m_data, m, n, split, tail_bi):
             piece(tail_bi, m_data, m, np.empty(m - m_data, dtype=dtype), None)
         return total(rsums), total(bsums), g
 
-    return SimpleNamespace(normal_norm=normal_norm, residual_gradient=residual_gradient, residual_norms=residual_norms)
+    def first_block_sums(x, b, n_first, data_rows):
+        ones = np.zeros(n, dtype=dtype)
+        ones[:n_first] = 1
+        out = np.empty(n, dtype=dtype)
+
+        def piece(bi, a, e, buf):
+            ax = scratch('ax', e - a, dtype)
+            table.matvec_rows(bi, a, e, x, ax)
+            p = np.array(b[a:e], dtype=np.float64)
+            p -= ax
+            np.multiply(p, p, out=p)
+            s = scratch('s', e - a, dtype)
+            np.copyto(s, p, casting='same_kind')
+            u = scratch('u', e - a, dtype)
+            table.matvec_rows(bi, a, e, ones, u)
+            ok = u != 0
+            np.divide(s, u, out=s, where=ok)
+            s[~ok] = 0
+            if e > data_rows:
+                s[max(0, data_rows - a):] = 0
+            if buf is None:
+                table.rmatvec_rows(bi, a, e, s, out)
+            else:
+                table.rmatvec_rows(bi, a, e, s, out, split, buf)
+
+        def rows(bi, lo, hi, buf):
+            for a, e in spans(lo, hi):
+                piece(bi, a, e, buf)
+        run(out, dtype, rows)
+        if tail_bi is not None and data_rows > m_data:
+            piece(tail_bi, m_data, m, None)
+        return np.array(out[:n_first])
+
+    return SimpleNamespace(normal_norm=normal_norm, residual_gradient=residual_gradient, residual_norms=residual_norms,
+                           first_block_sums=first_block_sums)
 
 
 def _make_table_operator(table, n_threads, promote=False, row_vectors=True):
@@ -1358,9 +1396,9 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         matvec's pass. CGLS only.
     row_vectors : bool, optional
         False: the solve keeps no vector of one value per row (``sc.Numerics(row_vectors=False)``):
-        ``b`` is parked on disk in ``scratch_dir`` and dropped from memory, and CGLS, the monitors and
-        the final ``|b - A x|`` run on the table's passes that make ``A p`` and the residual a piece
-        of rows at a time (:func:`_row_passes`). The gradient by recurrence as with the vectors, but
+        ``b`` is parked on disk in ``scratch_dir`` and dropped from memory, and CGLS, the monitors,
+        the final ``|b - A x|`` and the chi-squared per sky pixel run on the table's passes that make
+        ``A p`` and the residual a piece of rows at a time (:func:`_row_passes`). The gradient by recurrence as with the vectors, but
         where that form recomputes the gradient from the residual it carries (when the gradient's norm
         grows, about every other iteration on a large solve) this one makes ``b - A x`` from ``b``'s copy,
         so the iterates agree with ``gradient='recurrence'``'s to the rounding, not bit for bit; the
@@ -1395,7 +1433,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         ``(b - A x)^2`` over the observations with an entry in the pixel's column of the first sky
         term (every observation of the pixel, for a sky term without a coefficient). It is made from
         the residual the end of the solve forms and two more products of the matrix (about one
-        iteration's time, one vector of ``b``'s length). Only for a CSR / block system
+        iteration's time, one vector of ``b``'s length; with ``row_vectors=False`` a piece of rows at a
+        time, no such vector, one more product of the matrix). Only for a CSR / block system
         (``setup_lsqr``'s), not the COO path, and only when the right-hand side could be kept.
     snapshot : callable or None, optional
         Called as ``snapshot(iterate)`` after every ``snapshot_every``-th
@@ -1848,14 +1887,16 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
             wall = time.perf_counter() - t_solve
             b_ref = _rhs()
             squares = None
+            wanted = chi_squared is not None and b_ref is not None and 0 < n_first <= A_shape[1]
+            t0 = time.perf_counter()
             if passes is not None and b_ref is not None:     # no row-length vector: A x made a piece at a time
                 rr, bb, _g = passes.residual_norms(result[0], b_ref)
                 residual = (sqrt(rr), sqrt(bb))
-                if chi_squared is not None:
-                    logger.info("Chi-squared per sky pixel: not made (it needs the squared residual of every row, "
-                                "which a solve without row-length vectors does not hold)")
+                if wanted:                                   # the rows' squared residuals summed a piece at a time
+                    t0 = time.perf_counter()
+                    chi2[0] = passes.first_block_sums(result[0], b_ref, n_first, min(int(chi_squared), A_shape[0]))
             else:
-                if chi_squared is not None and op0 is not None and b_ref is not None and 0 < n_first <= A_shape[1]:
+                if wanted and op0 is not None:
                     squares = np.empty(A_shape[0], dtype=op0.dtype)
                 residual = _true_residual(matvec, result[0], b_ref, squares)
             del b_ref
@@ -1863,6 +1904,7 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                 t0 = time.perf_counter()
                 chi2[0] = _first_block_sums(op0, squares, n_first, min(int(chi_squared), A_shape[0]))
                 del squares
+            if chi2[0] is not None:
                 logger.info(f"Chi-squared per sky pixel: {time.perf_counter() - t0:.1f} s "
                             f"(sum {float(chi2[0].sum(dtype=np.float64)):.6e})")
             rec = _record(solver, result, history, residual, atol=atol, btol=btol, damp=damp, conlim=conlim,

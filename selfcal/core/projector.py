@@ -209,8 +209,11 @@ class ColumnProjector:
             def residual_norms(y, b, gradient=False):
                 rr, bb, g = inner_p.residual_norms(project(y), b, gradient)
                 return rr, bb, projected(g)
+
+            def first_block_sums(y, b, n_first, data_rows):     # the residual of A P, the sums over A's own entries
+                return inner_p.first_block_sums(project(y), b, n_first, data_rows)
             wrapped.row_passes = SimpleNamespace(normal_norm=normal_norm, residual_gradient=residual_gradient,
-                                                 residual_norms=residual_norms)
+                                                 residual_norms=residual_norms, first_block_sums=first_block_sums)
         return wrapped
 
     def mapped(self, index_map) -> 'ColumnProjector':

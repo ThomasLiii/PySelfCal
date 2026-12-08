@@ -16,7 +16,7 @@ pytest.importorskip('numba')
 import selfcal as sc  # noqa: E402
 from selfcal.core.cgls import _dot  # noqa: E402
 from selfcal.core.projector import ColumnProjector  # noqa: E402
-from selfcal.core.solve import _make_table_operator, apply_lsqr  # noqa: E402
+from selfcal.core.solve import _first_block_sums, _make_table_operator, _true_residual, apply_lsqr  # noqa: E402
 from selfcal.core.spill import ParkedVector  # noqa: E402
 from selfcal.core.system import setup_lsqr  # noqa: E402
 from tests.test_observation_table import GRID, _bits, _common, _frames  # noqa: E402
@@ -32,10 +32,11 @@ def test_the_passes_are_the_vector_products(tmp_path, threads, constrained):
     """``row_passes`` against the operator's vector products: ``normal_norm`` is ``normal_product``'s transpose product
     (bit for bit) and its ``|A p|^2``; ``residual_gradient`` is the float64 transpose product of the residual CGLS
     forms at its start and at its refresh; ``residual_norms`` is the monitor's ``|b - A x|`` and ``|b|`` and the
-    transpose product of the float32 residual. The right-hand side read from a parked copy, and through a column
-    constraint (``A P``) as well."""
+    transpose product of the float32 residual; ``first_block_sums`` is the chi-squared per sky pixel of the vector
+    form (bit for bit), with every row an observation and with the last rows constraint rows. The right-hand side read
+    from a parked copy, and through a column constraint (``A P``) as well."""
     t = _grouped(_frames(tmp_path))
-    op = _make_table_operator(t.A, threads, row_vectors=False)
+    op = op0 = _make_table_operator(t.A, threads, row_vectors=False)
     if constrained:
         n = op.shape[1]
         rng = np.random.default_rng(3)
@@ -72,6 +73,16 @@ def test_the_passes_are_the_vector_products(tmp_path, threads, constrained):
     np.testing.assert_allclose(rr, np.dot(piece, piece), rtol=1e-12)
     np.testing.assert_allclose(bb, np.dot(b.astype(np.float64), b.astype(np.float64)), rtol=1e-12)
     np.testing.assert_array_equal(_bits(np.asarray(g)), _bits(np.asarray(op.rmatvec(piece.astype(np.float32)))))
+    num_sky = GRID[0] * GRID[1]
+    n_first = num_sky if t.active_mask is None else int(np.count_nonzero(t.active_mask[:num_sky]))
+    m = op.shape[0]
+    for data_rows in (m, m - 7):
+        squares = np.empty(m, dtype=op0.dtype)
+        _true_residual(op.matvec, x, b, squares)
+        want = _first_block_sums(op0, squares, n_first, data_rows)
+        got = passes.first_block_sums(x, parked, n_first, data_rows)
+        assert got.shape == (n_first,) and got.dtype == want.dtype
+        np.testing.assert_array_equal(_bits(got), _bits(want))
     parked.discard()
 
 
@@ -155,7 +166,9 @@ def test_refusals(tmp_path):
 
 def test_through_the_api(tmp_path):
     """``sc.Numerics(row_vectors=False)`` on a camera with the table grouped by sky range: the cal agrees with the
-    recurrence's to the rounding; refused without a scratch directory."""
+    recurrence's to the rounding, its chi-squared per sky pixel (``sky_chi2``) too; refused without a scratch
+    directory."""
+    import h5py
     from selfcal.io.calfile import CalFile
     from tests.synthetic_exposures import DET as CAM
     from tests.synthetic_exposures import N_CHUNK_SIDE, REF_ARCSEC, write_exposures
@@ -178,6 +191,10 @@ def test_through_the_api(tmp_path):
         ok = np.isfinite(sa)
         np.testing.assert_array_equal(ok, np.isfinite(sb))
         np.testing.assert_allclose(sb[ok], sa[ok], rtol=0, atol=1e-4 * np.abs(sa[ok]).max())
+    with h5py.File(str(cals[True]), 'r') as fa, h5py.File(str(cals[False]), 'r') as fb:
+        ca, cb = fa['sky_chi2'][:], fb['sky_chi2'][:]
+    assert ca.shape == cb.shape and np.count_nonzero(ca) > 0 and np.count_nonzero(cb) > 0
+    np.testing.assert_allclose(cb, ca, rtol=1e-3, atol=1e-6 * ca.max())
     field = sc.Field(tmp_path / 'run_noscratch', cam, REF_ARCSEC,
                      compute=sc.Compute(workers=2, stage=None, matrix='compact'))
     field.reproject(paths)
