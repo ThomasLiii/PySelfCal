@@ -16,7 +16,7 @@ import os
 import shutil
 import tempfile
 import threading
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 from concurrent.futures import TimeoutError as _FutTimeout
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing.shared_memory import SharedMemory
@@ -425,9 +425,14 @@ def _compaction(pixel_counts, drop_cols, constraint_blocks, total_cols, alloc):
     return active_mask, col_map, n_active
 
 
+def _float32_exact(p) -> bool:
+    """Whether every value of ``p`` is exactly a float32 (the right-hand side is then kept in float32)."""
+    return p.dtype == np.float32 or p.size == 0 or np.array_equal(p, p.astype(np.float32).astype(np.float64))
+
+
 def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, num_sky_blocks, sky_rhs_moments,
                  constraint_blocks, min_observations, offset_min_observations, expansion, functions='computed',
-                 row_order='frame'):
+                 row_order='frame', rhs_dir=None):
     """``setup_lsqr(matrix='compact')``: the system as an :class:`~selfcal.core.observations.ObservationTable`.
 
     The workers build each batch's rows as always and ship their observations with the batch's share of the
@@ -435,8 +440,13 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     stored matrix's collation adds them, so the pixel state is the same bytes. The coverage floor, the constraint
     rows (a small stored matrix after the data rows), the column compaction and the right-hand side then follow the
     stored path's rules. ``row_order='sky'``: the data rows and their right-hand side are then regrouped by ranges of
-    reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor. Returns the
-    :class:`SetupResult`, or ``(None, None)`` when no subframe has data.
+    reference pixels (:func:`selfcal.core.observations.by_sky_range`) before the coverage floor. ``rhs_dir`` (with
+    ``row_order='sky'``): the right-hand side is never in memory: each batch's goes to an unnamed file there as it
+    arrives (float64, exact), the regrouping places it from that file into another, memory-mapped, in the dtype the
+    rule below gives (the same bytes), and that map is the result's ``b``; the files go when they are closed. At most
+    ``2 * max_workers`` batches are handed out and not yet folded, so the results waiting for their turn in batch order
+    stay bounded when the fold is slower than the workers. Returns the :class:`SetupResult`, or ``(None, None)`` when
+    no subframe has data.
     """
     from .observations import ObservationTable, _Block, _Expansion, by_sky_range
     total_cols = layout.total_cols
@@ -448,6 +458,10 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
     pixel_cross = {p: np.zeros(num_sky, dtype=np.float64) for p in pairs} if num_sky_blocks >= 2 else None
     blocks, b_pieces = [], []
     n_obs = n_entries = 0
+    raw, raw_f32 = None, True                     # rhs_dir: the batches' right-hand sides on disk, all float32-exact
+    if rhs_dir is not None:
+        os.makedirs(rhs_dir, exist_ok=True)
+        raw = tempfile.TemporaryFile(dir=rhs_dir)
 
     def fold(r):
         """One batch, in batch order: its moments added to the pixel state, its observations kept as a block;
@@ -472,18 +486,41 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
         n_entries += int(r['n_entries'])
         return b
 
+    # A finished batch's arrays wait in shared memory until its turn in batch order, so at most twice as many batches
+    # as workers are handed out and not yet folded (each worker one running, one finished and waiting); the next goes
+    # out as one is folded. When the fold is slower than the workers, the waiting results stay bounded.
+    in_flight = 2 * max_workers
+    queue = iter(enumerate(batched_tasks))
     try:
         with ProcessPoolExecutor(max_workers=max_workers, mp_context=worker_pool_context()) as executor:
-            futures = {executor.submit(_prep_lsqr_batch_worker, batch): i for i, batch in enumerate(batched_tasks)}
-            pending, next_id = {}, 0
-            for future in tqdm(as_completed(futures), total=len(futures), desc="Building the observation table",
-                               disable=not _state.progress_enabled):
-                pending[futures[future]] = future.result()
-                while next_id in pending:                 # batch-id order: the moments' float64 sums depend on it
-                    r = pending.pop(next_id)
-                    next_id += 1
-                    if r is not None:
-                        b_pieces.append(fold(r))
+            futures, pending, next_id = {}, {}, 0
+
+            def submit():
+                for i, batch in queue:
+                    futures[executor.submit(_prep_lsqr_batch_worker, batch)] = i
+                    return
+
+            for _ in range(in_flight):
+                submit()
+            with tqdm(total=len(batched_tasks), desc="Building the observation table",
+                      disable=not _state.progress_enabled) as bar:
+                while futures:
+                    done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        pending[futures.pop(future)] = future.result()
+                        bar.update()
+                    while next_id in pending:             # batch-id order: the moments' float64 sums depend on it
+                        r = pending.pop(next_id)
+                        next_id += 1
+                        if r is not None:
+                            piece = fold(r)
+                            if raw is None:
+                                b_pieces.append(piece)
+                            else:
+                                raw_f32 = raw_f32 and _float32_exact(piece)
+                                np.asarray(piece, dtype=np.float64).tofile(raw)
+                            del piece
+                        submit()
     finally:
         for shm in shm_objects:
             shm.close()
@@ -528,19 +565,40 @@ def _setup_table(batched_tasks, *, max_workers, shm_objects, layout, num_sky, nu
         tail.indices = tail.indices.astype(np.int32, copy=False)
         tail.indptr = tail.indptr.astype(np.int32, copy=False)
 
-    # The right-hand side: float32 when every value is exactly representable (the stored path's rule).
+    # The right-hand side: float32 when every value is exactly representable (the stored path's rule), the pieces
+    # copied in one at a time and each released once copied (never the pieces and the whole at once).
     pieces = b_pieces + tail_b
-    can_f32 = all(p.dtype == np.float32 or p.size == 0 or np.array_equal(p, p.astype(np.float32).astype(np.float64))
-                  for p in pieces)
-    full_b = (np.concatenate([p.astype(np.float32, copy=False) for p in pieces]) if can_f32
-              else np.concatenate(pieces))
-    del b_pieces, tail_b, pieces
+    del b_pieces, tail_b
+    can_f32 = all(_float32_exact(p) for p in pieces) and raw_f32
+    n_b = sum(int(p.shape[0]) for p in pieces) + (n_obs if raw is not None else 0)
+    dt = np.float32 if can_f32 else (np.float64 if raw is not None else np.result_type(*[p.dtype for p in pieces]))
+    if raw is None:
+        full_b = np.empty(n_b, dtype=dt)
+        pos = 0
+    else:                                         # the data rows' part is placed by the regrouping, from the disk
+        raw.flush()
+        src = np.memmap(raw, dtype=np.float64, mode='r', shape=(n_obs,))
+        mapped = tempfile.TemporaryFile(dir=rhs_dir)
+        mapped.truncate(n_b * np.dtype(dt).itemsize)
+        full_b = np.memmap(mapped, dtype=dt, mode='r+', shape=(n_b,))
+        pos = n_obs
+    while pieces:
+        p = pieces.pop(0)
+        full_b[pos:pos + p.shape[0]] = p
+        pos += int(p.shape[0])
+        del p
 
     if row_order == 'sky':
         entries = sum(blk.nnz for blk in blocks)
-        blocks, b_data = by_sky_range(blocks, full_b[:n_obs], num_sky, gbase, threads=max_workers)
-        full_b[:n_obs] = b_data
-        del b_data, gbase
+        if raw is None:
+            blocks, b_data = by_sky_range(blocks, full_b[:n_obs], num_sky, gbase, threads=max_workers)
+            full_b[:n_obs] = b_data
+            del b_data
+        else:
+            blocks, _ = by_sky_range(blocks, src, num_sky, gbase, threads=max_workers, out=full_b[:n_obs])
+            del src
+            raw.close()
+        del gbase
     table = ObservationTable(blocks, tail, n_active, model, threads=max_workers, functions=functions,
                              row_order=row_order, entries=entries if row_order == 'sky' else None)
     if drop_cols is not None:
@@ -599,7 +657,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                min_observations: int | None = None,
                offset_min_observations: list | None = None,
                matrix: str = 'stored', window_edge: str = 'partial', functions: str = 'computed',
-               row_order: str = 'frame') -> SetupResult:
+               row_order: str = 'frame', rhs_on_disk: bool = False) -> SetupResult:
     """Prepares the LSQR matrix A and vector b for all subframes in parallel.
 
     ``matrix``: how the matrix is kept. ``'stored'`` (default): its entries, as a csr matrix or the block storages
@@ -612,8 +670,10 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     mostly zero packed: faster passes for a larger table, the same values). ``row_order``, with the table:
     ``'frame'`` (each frame's rows together, the stored matrix's order) or ``'sky'`` (the rows regrouped by ranges of
     reference pixels, in their order within each: :func:`selfcal.core.observations.by_sky_range`; the same rows in
-    another order, so the sums over rows round differently). ``moments_only`` and ``reduce`` build no matrix and
-    ignore these.
+    another order, so the sums over rows round differently). ``rhs_on_disk``, with ``row_order='sky'``: the
+    right-hand side is parked in ``batch_spill_dir`` while the rows are regrouped and placed back from the copy, so it
+    is never in memory twice (``sc.Numerics(row_vectors=False)``; the same bytes, a write and a read of the right-hand
+    side more). ``moments_only`` and ``reduce`` build no matrix and ignore these.
 
     ``fixed_sky``: the sky is known and already subtracted from the data (by a
     frame hook): no sky entries and no sky damping rows are emitted, so the
@@ -842,6 +902,9 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                          "ranges of reference pixels)")
     if row_order == 'sky' and matrix != 'compact':
         raise ValueError("row_order='sky' orders the observation table's rows: it needs matrix='compact'")
+    if rhs_on_disk and (row_order != 'sky' or batch_spill_dir is None):
+        raise ValueError("rhs_on_disk parks the right-hand side while the rows are regrouped: it needs row_order='sky' "
+                         "and a batch_spill_dir to park it in")
     compact = matrix == 'compact' and not moments_only and reduce is None
     if compact:
         from .observations import require_numba
@@ -1250,7 +1313,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                             num_sky=num_sky, num_sky_blocks=num_sky_blocks, sky_rhs_moments=sky_rhs_moments,
                             constraint_blocks=_constraint_blocks, min_observations=min_observations,
                             offset_min_observations=offset_min_observations, expansion=expansion, functions=functions,
-                            row_order=row_order)
+                            row_order=row_order, rhs_dir=batch_spill_dir if rhs_on_disk else None)
 
     # Per-batch streaming accumulators for pixel_counts and pixel_fisher.
     # Allocated up front and accumulated batch-by-batch as worker results

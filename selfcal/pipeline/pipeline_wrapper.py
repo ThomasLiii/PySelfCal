@@ -761,7 +761,7 @@ class Calibrator(Reprojector):
                    fixed_sky: bool = False, moments_only: bool = False, reduce=None,
                    min_observations: int | None = None, offset_min_observations: list | None = None,
                    matrix: str = 'stored', window_edge: str = 'partial', functions: str = 'computed',
-                   row_order: str = 'frame') -> None:
+                   row_order: str = 'frame', rhs_on_disk: bool = False) -> None:
         """Build the LSQR system for K chunk maps.
 
         ``min_observations``: the sky pixels observed fewer times than this leave
@@ -775,7 +775,8 @@ class Calibrator(Reprojector):
         ``sc.Compute(matrix=)``; :func:`selfcal.core.system.setup_lsqr`). ``functions``, with the table:
         ``'computed'`` (the model's functions evaluated at every pass) or ``'stored'`` (their values kept with
         the table; ``sc.Compute(functions=)``). ``row_order``, with the table: ``'frame'`` or ``'sky'`` (its rows
-        grouped by ranges of reference pixels; ``sc.Numerics(row_order=)``).
+        grouped by ranges of reference pixels; ``sc.Numerics(row_order=)``). ``rhs_on_disk``, with ``row_order='sky'``:
+        the right-hand side parked on scratch disk while the rows are regrouped (``sc.Numerics(row_vectors=False)``).
 
         ``fixed_sky``: the sky is known and subtracted from the data by a frame
         hook (``postprocess_func``): the system fits the offset terms alone, and :meth:`save_calibration` writes the solved
@@ -950,7 +951,8 @@ class Calibrator(Reprojector):
                 outlier_chunk_groups=outlier_chunk_groups,
                 fixed_sky=fixed_sky, moments_only=moments_only, reduce=reduce,
                 min_observations=min_observations, offset_min_observations=offset_min_observations,
-                matrix=matrix, window_edge=window_edge, functions=functions, row_order=row_order)
+                matrix=matrix, window_edge=window_edge, functions=functions, row_order=row_order,
+                rhs_on_disk=rhs_on_disk)
             self.fixed_sky = bool(fixed_sky)
             # setup_lsqr returns a SetupResult (named, so no arity branching).
             # When it parked the pixel state on scratch, the three arrays come
@@ -1077,7 +1079,8 @@ class Calibrator(Reprojector):
                    precondition: bool = True, solver: str = 'lsmr', use_float32: bool = False,
                    n_threads: int = 32, conlim: float = 1e8, snapshots=None, stop=None, monitor=None,
                    scratch_dir: str | None = None, deflate=None, vectors=None, exclusions=None,
-                   signatures=None, held=None, gradient: str = 'recomputed', chi_squared: bool = True) -> None:
+                   signatures=None, held=None, gradient: str = 'recomputed', row_vectors: bool = True,
+                   chi_squared: bool = True) -> None:
         """Solve the assembled LSQR system, storing the result in ``self.x`` and the record of the
         solve in ``self.solve_record``. ``chi_squared``: also keep the chi-squared of the solution per sky pixel
         (``self.pixel_chi2``, which :meth:`save_calibration` writes as ``sky_chi2``; made at the end of the solve,
@@ -1140,6 +1143,9 @@ class Calibrator(Reprojector):
         gradient : {'recomputed', 'recurrence'}, optional
             How CGLS has each iteration's gradient (``sc.Numerics(gradient=)``;
             :func:`~selfcal.core.solve.apply_lsqr`).
+        row_vectors : bool, optional
+            False: no vector of one value per row in the solve (``sc.Numerics(row_vectors=)``;
+            :func:`~selfcal.core.solve.apply_lsqr`).
         exclusions, signatures : list or None, optional
             The model's hard constraints (:meth:`~selfcal.models.spec.ModelSpec.column_exclusions`,
             :meth:`~selfcal.models.spec.ModelSpec.signature_exclusions`;
@@ -1195,6 +1201,8 @@ class Calibrator(Reprojector):
                     snap['vectors'] = vectors
                 if gradient != 'recomputed':
                     snap['gradient'] = gradient      # CGLS's gradient by recurrence (``sc.Numerics(gradient=)``)
+                if not row_vectors:
+                    snap['row_vectors'] = False      # no row-length vector in the solve (``sc.Numerics(row_vectors=)``)
                 # Spill setup products unused during the solve; restored (byte
                 # identically) in the finally so save_calibration and any
                 # post-solve consumer see unchanged state even on error.

@@ -50,6 +50,8 @@ def run_calibration(spec, ctx=None):
 
 def _run_plain(ctx):
     spec = ctx.spec
+    if spec.memory_guard:
+        staging.start_rss_guardrail()
     frame_dir = stage_run(ctx)
     cal_paths, mosaic_paths = [], []
     for job in ctx.jobs():

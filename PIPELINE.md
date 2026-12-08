@@ -381,23 +381,36 @@ Key knobs (per map `m`; the block field, then the model's setting, in parenthese
   while a deliberately under-converged 30-iteration template fit moves by
   ~1e-3 of it — and two different thread counts differ from each other by as
   much as either differs from the sequential kernel.
-- **Two options of the observation table's solve** (`sc.Compute(matrix='compact')`), both off by default.
+- **Three options of the observation table's solve** (`sc.Compute(matrix='compact')`), all off by default.
   `sc.Numerics(gradient='recurrence')` lets CGLS carry its gradient by recurrence from the transpose product of
   the matvec's own result, which the table forms in the matvec's pass, so an iteration makes the rows once instead
-  of twice (within rounding of the two-pass form). `sc.Numerics(row_order='sky')` regroups the table's rows into
+  of twice, and once more when the gradient's norm grows, where the recurrence recomputes it from the residual
+  (about every other iteration on a large solve; within rounding of the two-pass form). `sc.Numerics(row_order='sky')` regroups the table's rows into
   blocks by ranges of reference pixels, each range's rows in frame order: each thread of the transpose product then
   owns whole blocks, and so the sky columns of their pixels, which it sums in place, and the private buffers cover
   the offset columns only (`threads x offset columns` instead of `threads x columns`, on a full field most of the
   buffers' memory). The rows are the same, in another order, so the sums over rows round differently. The regrouping
   runs once after the build, a field at a time (`selfcal.core.observations.by_sky_range`), with one field's array
-  (4 bytes per observation) and each row's frame of extra memory.
+  (4 bytes per observation) of extra memory. `sc.Numerics(row_vectors=False)` (with the two others and
+  `sc.Compute(scratch=)`) keeps no vector of one value per observation: the right-hand side goes to the scratch disk
+  as the build makes it and stays there (memory-mapped), each pass makes `A p` or the residual 4 M rows at a time, and
+  CGLS carries the residual's norm by recurrence between its exact refreshes. It saves 8 bytes per observation in the
+  iterations (12 against the recurrence's float64 residual) and 8 to 16 at the build's end and its regrouping. It
+  costs a recomputation of the gradient from `b - A x` (two makings of those rows and a read of the right-hand side)
+  where the recurrence would read its residual, so an iteration makes the rows about as often as the default
+  gradient does, and iterates equal to the recurrence's to the rounding, not bit for bit.
 - **The deflation's setup makes its smooth patterns where it reads them** (`sc.Fit(deflate=sc.Deflate(...))`): in its
   two passes over the matrix (a block of rows at a time, the patterns at each entry's column), its Gram matrices and
   the directions `V` (a block of columns at a time), instead of holding them as an array of `8 × patterns` bytes per
   covered unknown (17 GB for 30 patterns on 71 M columns). Each value is the same product of the two axis functions
   and the column's norm, taken in the same order, so the setup's results are the same bits. A constraint on a sky
   term (`sc.Sky(exclude=...)`) changes the patterns, and the setup then keeps them as an array, as does
-  `sc.Deflate(exclude=sc.Degenerate(...))` from its re-basing on.
+  `sc.Deflate(exclude=sc.Degenerate(...))` from its re-basing on. The first pass's threads each keep the offsets'
+  response to the patterns, `8 × patterns` bytes per offset column per thread (4 GB at 3.3 M offset columns and 150
+  patterns); `sc.Deflate(thread_rows='contiguous')` gives each thread one run of consecutive row chunks and keeps the
+  response of the offset columns its rows touch alone (a fraction of them with rows in frame order or grouped by sky
+  range; the log says how many), off by default: the same products summed in another grouping, so the setup's
+  results differ in the last bits.
 - **The sky-signature exclusion without the deflation's vectors** (`sc.Deflate(direct=False)`): a deflated solve
   keeps the pattern directions and their images, `2 × 4 × patterns` bytes per covered unknown with float32 products
   and twice that while its setup makes them, which on a large field with several sky terms outgrows the matrix itself
@@ -727,7 +740,8 @@ scripts' `zodi_utils.load_cal_offsets` are its consumers. Schema varies by
   after the first when there are several
 - `sky_chi2` — `(ref_h, ref_w)` float32 — the chi-squared of the solution per sky pixel: the sum of the squared
   weighted residuals of the pixel's observations (those with an entry in the first sky term), 0 where it has
-  none. Made at the end of the solve (about one iteration's time), or by a SKY pass from its per-pixel sums;
+  none. Made at the end of the solve (about one iteration's time; a piece of rows at a time with
+  `sc.Numerics(row_vectors=False)`), or by a SKY pass from its per-pixel sums;
   absent with `sc.Fit(chi_squared=False)`, in snapshots, in a stitched cal (its tiles' cals hold it) and in
   cals made before it existed. With a model weight that is the inverse noise
   (`sc.Model(weight=sc.Variance(...))`) it is the pixel's chi-squared, and

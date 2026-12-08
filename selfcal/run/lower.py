@@ -75,6 +75,11 @@ def setup_options(recipe, compute, instrument) -> dict:
             raise ConfigError(f"Numerics(row_order={recipe.numerics.row_order!r}) orders the observation table's rows: "
                               "it needs sc.Compute(matrix='compact')")
         options['row_order'] = recipe.numerics.row_order
+    if not recipe.numerics.row_vectors:
+        if compute.matrix != 'compact' or compute.scratch is None:
+            raise ConfigError("Numerics(row_vectors=False) keeps the right-hand side on the scratch disk and makes the "
+                              "rows a piece at a time: it needs sc.Compute(matrix='compact', scratch=...)")
+        options['rhs_on_disk'] = True             # the right-hand side regrouped through the scratch disk
     return options
 
 
@@ -103,6 +108,12 @@ def solver_options(recipe) -> dict:
             raise ConfigError(f"Numerics(gradient={recipe.numerics.gradient!r}) is CGLS's (Fit(method='cgls')); "
                               f"the recipe's method is {fit.method!r}")
         out['gradient'] = recipe.numerics.gradient
+    if not recipe.numerics.row_vectors:
+        if fit.vectors == 'float64' and fit.float32:
+            raise ConfigError("Numerics(row_vectors=False) makes the products in the matrix's precision, a piece of rows "
+                              "at a time; Fit(vectors='float64') on float32 products makes them in float64 from a "
+                              "float64 residual of one value per observation: set one or the other")
+        out['row_vectors'] = False
     return out
 
 
@@ -320,7 +331,8 @@ def lower(field, recipe=None, *, task='cal', jobs=None, tiles=None, passes=None,
             make_mosaic=coadd is not None, instrument_maps=coadd is not None and coadd.instrument_maps,
             cal_override=cal, passes=None if passes is None else passes_spec(passes),
             start=None if starts is None else {j.name: starts[j.name] for j in group}, snapshots=snapshots,
-            monitor=monitor, gauge=recipe.fit.gauge)
+            monitor=monitor, gauge=recipe.fit.gauge,
+            memory_guard=True if compute.memory_guard is None else bool(compute.memory_guard))
         if tiles is not None:
             spec.suffix = _suffix(tiles.tile_name, recipe.name)
             spec.tiling = tiling_spec(tiles, field, recipe, compute, scratch, frames_dir)

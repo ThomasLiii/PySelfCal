@@ -923,10 +923,172 @@ def _make_owned_rmatvec(table, n_threads):
 
     _rmatvec.normal = _normal
     _rmatvec.promoted = _promoted
+    _rmatvec.passes = _row_passes(table, pieces, ex, _run, m_data, m, n, split, tail_bi)
     return _rmatvec, ex, len(pieces)
 
 
-def _make_table_operator(table, n_threads, promote=False):
+#: Rows per piece of a pass that keeps no row-length vector (:func:`_row_passes`).
+_PASS_ROWS = 1 << 22
+
+
+def _row_passes(table, pieces, ex, run, m_data, m, n, split, tail_bi):
+    """The passes over the observation table that keep no row-length vector (``Numerics(row_vectors=False)``), on the
+    pieces, threads and reduction of :func:`_make_owned_rmatvec` (``run``). Each makes :data:`_PASS_ROWS` rows at a
+    time with the rows' own arithmetic, so its products are those of the vector forms bit for bit; its sums of squares
+    are added piece by piece in row order (float64; the same for a thread count, the vector forms' to the rounding):
+
+    - ``normal_norm(x) -> (A^T (A x), |A x|^2)``: the fused product (``normal``) and the squares of its ``A x``;
+    - ``residual_gradient(x, b, start) -> (A^T r, |r|^2)``, ``r = b - A x`` in float64 as CGLS forms it (``start``:
+      float64 ``b`` minus ``A x``; otherwise, as its refresh, the difference in the products' dtype; ``x`` None:
+      ``r = b``), the transpose product in float64 (``promoted``);
+    - ``residual_norms(x, b, gradient=False) -> (|b - A x|^2, |b|^2, A^T r or None)``: the monitor's and the solve
+      record's residual, and with ``gradient`` the transpose product of ``r`` rounded to the products' dtype (the
+      monitor's ``rmatvec``);
+    - ``first_block_sums(x, b, n_first, data_rows) -> sums``: the chi-squared per column of the first ``n_first``
+      columns, as :func:`_first_block_sums` makes it from the squared residuals of :func:`_true_residual` (the same
+      values in the products' dtype, the same transpose product), ``u = A e`` and the residual made a piece at a time;
+      the rows from ``data_rows`` on add nothing.
+
+    ``b``: an array or a :class:`~selfcal.core.spill.ParkedVector`, read a piece at a time; ``x`` as the vector forms
+    take it. Memory: a few pieces of :data:`_PASS_ROWS` rows per thread."""
+    from types import SimpleNamespace
+    dtype = table.dtype
+    local = threading.local()
+
+    def scratch(name, size, dt):
+        buf = getattr(local, name, None)
+        if buf is None or buf.shape[0] < size:
+            buf = np.empty(max(int(size), min(_PASS_ROWS, m)), dtype=dt)
+            setattr(local, name, buf)
+        return buf[:size]
+
+    def spans(lo, hi):
+        return [(a, min(hi, a + _PASS_ROWS)) for a in range(lo, hi, _PASS_ROWS)]
+
+    def total(sums):
+        acc = 0.0
+        for a in sorted(sums):
+            acc += sums[a]
+        return acc
+
+    def square(v, a, sums):
+        d = scratch('square', v.shape[0], np.float64)
+        np.copyto(d, v, casting='unsafe')
+        sums[a] = float(np.dot(d, d))
+
+    def normal_norm(x):
+        t = np.empty(n, dtype=np.float64)
+        sums = {}
+
+        def rows(bi, lo, hi, buf):
+            for a, e in spans(lo, hi):
+                q = scratch('q', e - a, dtype)
+                table.normal_rows(bi, a, e, x, q, t, split, buf)
+                square(q, a, sums)
+        run(t, np.float64, rows)
+        if tail_bi is not None:
+            q = np.empty(m - m_data, dtype=dtype)
+            table.normal_rows(tail_bi, m_data, m, x, q, t)
+            square(q, m_data, sums)
+        return t, total(sums)
+
+    def residual_gradient(x, b, start):
+        t = np.empty(n, dtype=np.float64)
+        sums = {}
+
+        def piece(bi, a, e, r, ax):
+            bp = np.asarray(b[a:e])
+            if x is None or start:
+                np.copyto(r, bp, casting='unsafe')
+            if x is not None:
+                table.matvec_rows(bi, a, e, x, ax)
+                if start:
+                    np.subtract(r, ax, out=r, casting='unsafe')
+                else:
+                    np.subtract(np.asarray(bp, dtype=dtype), ax, out=r, casting='unsafe')
+            sums[a] = float(np.dot(r, r))
+
+        def rows(bi, lo, hi, buf):
+            for a, e in spans(lo, hi):
+                r = scratch('r', e - a, np.float64)
+                piece(bi, a, e, r, scratch('ax', e - a, dtype))
+                table.rmatvec_rows(bi, a, e, r, t, split, buf)
+        run(t, np.float64, rows)
+        if tail_bi is not None:
+            r = np.empty(m - m_data, dtype=np.float64)
+            piece(tail_bi, m_data, m, r, np.empty(m - m_data, dtype=dtype))
+            table.rmatvec_rows(tail_bi, m_data, m, r, t)
+        return t, total(sums)
+
+    def residual_norms(x, b, gradient=False):
+        g = np.empty(n, dtype=dtype) if gradient else None
+        rsums, bsums = {}, {}
+
+        def piece(bi, a, e, ax, buf):
+            table.matvec_rows(bi, a, e, x, ax)
+            p = np.array(b[a:e], dtype=np.float64)
+            bsums[a] = float(np.dot(p, p))
+            p -= ax
+            rsums[a] = float(np.dot(p, p))
+            if gradient:
+                r32 = p.astype(dtype)
+                if buf is None:
+                    table.rmatvec_rows(bi, a, e, r32, g)
+                else:
+                    table.rmatvec_rows(bi, a, e, r32, g, split, buf)
+
+        def rows(bi, lo, hi, buf):
+            for a, e in spans(lo, hi):
+                piece(bi, a, e, scratch('ax', e - a, dtype), buf)
+        if gradient:
+            run(g, dtype, rows)
+        else:
+            def work(i):
+                for bi, lo, hi in pieces[i][2]:
+                    rows(bi, lo, hi, None)
+            list(ex.map(work, range(len(pieces))))
+        if tail_bi is not None:
+            piece(tail_bi, m_data, m, np.empty(m - m_data, dtype=dtype), None)
+        return total(rsums), total(bsums), g
+
+    def first_block_sums(x, b, n_first, data_rows):
+        ones = np.zeros(n, dtype=dtype)
+        ones[:n_first] = 1
+        out = np.empty(n, dtype=dtype)
+
+        def piece(bi, a, e, buf):
+            ax = scratch('ax', e - a, dtype)
+            table.matvec_rows(bi, a, e, x, ax)
+            p = np.array(b[a:e], dtype=np.float64)
+            p -= ax
+            np.multiply(p, p, out=p)
+            s = scratch('s', e - a, dtype)
+            np.copyto(s, p, casting='same_kind')
+            u = scratch('u', e - a, dtype)
+            table.matvec_rows(bi, a, e, ones, u)
+            ok = u != 0
+            np.divide(s, u, out=s, where=ok)
+            s[~ok] = 0
+            if e > data_rows:
+                s[max(0, data_rows - a):] = 0
+            if buf is None:
+                table.rmatvec_rows(bi, a, e, s, out)
+            else:
+                table.rmatvec_rows(bi, a, e, s, out, split, buf)
+
+        def rows(bi, lo, hi, buf):
+            for a, e in spans(lo, hi):
+                piece(bi, a, e, buf)
+        run(out, dtype, rows)
+        if tail_bi is not None and data_rows > m_data:
+            piece(tail_bi, m_data, m, None)
+        return np.array(out[:n_first])
+
+    return SimpleNamespace(normal_norm=normal_norm, residual_gradient=residual_gradient, residual_norms=residual_norms,
+                           first_block_sums=first_block_sums)
+
+
+def _make_table_operator(table, n_threads, promote=False, row_vectors=True):
     """The SpMV operator of an :class:`~selfcal.core.observations.ObservationTable`.
 
     ``A @ x``: the row pieces of :func:`_row_spans` in threads, each row's entries made and multiplied by the table's
@@ -936,6 +1098,8 @@ def _make_table_operator(table, n_threads, promote=False):
     reduction order as the stored storages give the same bytes for the same thread count; a vector wider than the
     entries goes through the sequential scatter in the promoted dtype, as there. A table grouped by sky range has
     the transpose products of :func:`_make_owned_rmatvec` (private buffers for the offset columns only).
+    ``row_vectors=False`` (such a table): the operator also carries ``row_passes``, the passes of :func:`_row_passes`
+    that keep no row-length vector, which CGLS, the monitor and the solve record then use in place of ``matvec``.
     """
     from .observations import warm_up
     warm_up()
@@ -1017,6 +1181,11 @@ def _make_table_operator(table, n_threads, promote=False):
     op = LinearOperator((m, n), matvec=_matvec, rmatvec=_rmatvec, dtype=dtype)
     op.normal_product = _normal_product
     op.rmatvec_promoted = _rmatvec_promoted
+    if not row_vectors:
+        if _rowsplit is None or not hasattr(_rowsplit, 'passes'):
+            raise ValueError("row_vectors=False: the passes that keep no row-length vector need the table grouped by "
+                             "sky range (row_order='sky') and more than one thread for its transpose product")
+        op.row_passes = _rowsplit.passes
     op._executor = executor
     op._rmatvec_executor = _rex
     op._table = table
@@ -1176,7 +1345,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                 snapshot_every: int | None = None, stop=None, monitor=None,
                 sky_names=None, scratch_dir=None, deflate=None, exclusions=None,
                 vectors=None, signatures=None, held=None,
-                gradient='recomputed', chi_squared=None) -> np.ndarray | tuple[np.ndarray, SolveRecord]:
+                gradient='recomputed', row_vectors=True,
+                chi_squared=None) -> np.ndarray | tuple[np.ndarray, SolveRecord]:
     """Applies LSQR or LSMR to solve for the sky and detector offsets.
 
     Parameters
@@ -1224,6 +1394,17 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         by a transpose product, or carried along from the transpose product of the matvec's own
         result, which an operator with ``normal_product`` (the observation table) forms in the
         matvec's pass. CGLS only.
+    row_vectors : bool, optional
+        False: the solve keeps no vector of one value per row (``sc.Numerics(row_vectors=False)``):
+        ``b`` is parked on disk in ``scratch_dir`` and dropped from memory, and CGLS, the monitors,
+        the final ``|b - A x|`` and the chi-squared per sky pixel run on the table's passes that make
+        ``A p`` and the residual a piece of rows at a time (:func:`_row_passes`). The gradient by recurrence as with the vectors, but
+        where that form recomputes the gradient from the residual it carries (when the gradient's norm
+        grows, about every other iteration on a large solve) this one makes ``b - A x`` from ``b``'s copy,
+        so the iterates agree with ``gradient='recurrence'``'s to the rounding, not bit for bit; the
+        solver's residual estimate between two refreshes is carried by recurrence. Needs CGLS with ``gradient='recurrence'``, no damping, an
+        :class:`~selfcal.core.observations.ObservationTable` grouped by sky range, more than one
+        thread, a ``scratch_dir``, and no deflation or ``Deflate(direct=False)``.
     n_threads : int, optional
         Thread count for the parallel SpMV ``LinearOperator``; <=1 uses scipy's
         serial matvec (default 32).
@@ -1252,7 +1433,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         ``(b - A x)^2`` over the observations with an entry in the pixel's column of the first sky
         term (every observation of the pixel, for a sky term without a coefficient). It is made from
         the residual the end of the solve forms and two more products of the matrix (about one
-        iteration's time, one vector of ``b``'s length). Only for a CSR / block system
+        iteration's time, one vector of ``b``'s length; with ``row_vectors=False`` a piece of rows at a
+        time, no such vector, one more product of the matrix). Only for a CSR / block system
         (``setup_lsqr``'s), not the COO path, and only when the right-hand side could be kept.
     snapshot : callable or None, optional
         Called as ``snapshot(iterate)`` after every ``snapshot_every``-th
@@ -1343,6 +1525,19 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         if damp:
             raise ValueError(f"deflation needs an undamped solve (damp=0, got {damp}): the solver's damping would act on "
                              "the deflated unknowns only")
+    if not row_vectors:
+        why = ("CGLS with gradient='recurrence'" if solver != 'cgls' or gradient != 'recurrence' else
+               'an undamped solve' if damp else
+               "the observation table grouped by sky range (matrix='compact', row_order='sky')"
+               if not isinstance(A, ObservationTable) or A.row_order != 'sky' else
+               'more than one thread' if int(n_threads) <= 1 else
+               'a scratch directory to park the right-hand side in' if scratch_dir is None else
+               "the products in the matrix's precision (not vectors='float64' on float32 products, which makes them in "
+               "float64 from a float64 residual of one value per row)" if vectors == 'float64' and use_float32 else
+               "no deflation, or Deflate(direct=False) (a direct deflation's start and refresh make row-length "
+               "vectors)" if deflate is not None and getattr(deflate, 'direct', True) else None)
+        if why is not None:
+            raise ValueError(f"row_vectors=False (no row-length vector in the solve) needs {why}")
     if vectors not in (None, 'float32', 'float64'):
         raise ValueError(f"vectors={vectors!r}: 'float32', 'float64' or None")
     if vectors == 'float32' and not use_float32:
@@ -1418,7 +1613,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                         _blk.data = _blk.data.astype(np.float32)
             if not promote:                   # CGLS carries its residual in the products' precision
                 _b_in = b
-                b = _b_in.astype(np.float32)
+                # without row vectors b is only read (parked below), so one already in float32 is not copied
+                b = _b_in.astype(np.float32, copy=row_vectors)
                 del _b_in
             elif products64 and b.dtype != np.float64:     # its float64 residual starts from b (exact upcast), and
                 b = b.astype(np.float64)                   # the deflation's shift of b is kept in float64
@@ -1685,20 +1881,30 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
         n_first = num_sky if first is None else int(np.count_nonzero(first))
         chi2 = [None]
 
-        def _finish(matvec, result, t_solve, op0=None):
+        def _finish(matvec, result, t_solve, op0=None, passes=None):
             # The solve's wall time, then |b - A x| with one product of the
             # operator the solver ran on (the scaled A, the scaled x).
             wall = time.perf_counter() - t_solve
             b_ref = _rhs()
             squares = None
-            if chi_squared is not None and op0 is not None and b_ref is not None and 0 < n_first <= A_shape[1]:
-                squares = np.empty(A_shape[0], dtype=op0.dtype)
-            residual = _true_residual(matvec, result[0], b_ref, squares)
+            wanted = chi_squared is not None and b_ref is not None and 0 < n_first <= A_shape[1]
+            t0 = time.perf_counter()
+            if passes is not None and b_ref is not None:     # no row-length vector: A x made a piece at a time
+                rr, bb, _g = passes.residual_norms(result[0], b_ref)
+                residual = (sqrt(rr), sqrt(bb))
+                if wanted:                                   # the rows' squared residuals summed a piece at a time
+                    t0 = time.perf_counter()
+                    chi2[0] = passes.first_block_sums(result[0], b_ref, n_first, min(int(chi_squared), A_shape[0]))
+            else:
+                if wanted and op0 is not None:
+                    squares = np.empty(A_shape[0], dtype=op0.dtype)
+                residual = _true_residual(matvec, result[0], b_ref, squares)
             del b_ref
             if squares is not None:
                 t0 = time.perf_counter()
                 chi2[0] = _first_block_sums(op0, squares, n_first, min(int(chi_squared), A_shape[0]))
                 del squares
+            if chi2[0] is not None:
                 logger.info(f"Chi-squared per sky pixel: {time.perf_counter() - t0:.1f} s "
                             f"(sum {float(chi2[0].sum(dtype=np.float64)):.6e})")
             rec = _record(solver, result, history, residual, atol=atol, btol=btol, damp=damp, conlim=conlim,
@@ -1783,7 +1989,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                 result = _run_solver(solver_op, _b_owned, _x0_owned, solver, **kw)
                 if defl is not None:
                     result = (_as_solution(result[0], exact=True),) + tuple(result[1:])
-                record = _finish(op.matvec if hasattr(op, 'matvec') else op.dot, result, t_solve, op0)
+                record = _finish(op.matvec if hasattr(op, 'matvec') else op.dot, result, t_solve, op0,
+                                 getattr(op, 'row_passes', None))
                 if products64:
                     record.products = 'float64'
                 if responses is not None:
@@ -1807,13 +2014,17 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
 
         _b_kept = (ParkedVector(_b_owned[0], scratch_dir, label='the right-hand side (for the true residual)')
                    if solver in ('lsqr', 'cgls') or deflate is not None else None)
+        if not row_vectors:
+            if not _b_kept.available:
+                raise RuntimeError(f"row_vectors=False: the right-hand side could not be parked ({_b_kept.reason})")
+            _b_owned[0] = None                       # only its parked copy is read from here on
         if solver == 'cgls':
             solve_kw.update(refresh=_rhs, vectors=vdt)
         elif vdt is not None:
             solve_kw['vectors'] = vdt
         try:
             if is_block or is_split or is_table:
-                op = (_make_table_operator(A_csr, n_threads, promote=promote) if is_table else
+                op = (_make_table_operator(A_csr, n_threads, promote=promote, row_vectors=row_vectors) if is_table else
                       _make_parallel_operator_colsplit(A_csr, n_threads, A_csr.nranges, promote=promote)
                       if is_split else
                       _make_parallel_operator_blocks(A_csr, n_threads, a_owned=a_owned, promote=promote))

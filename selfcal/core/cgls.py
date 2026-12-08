@@ -25,6 +25,9 @@ Memory: the residual and one product in the products' precision (``m`` each, lik
 product), and three ``n``-vectors in ``vectors``' precision (the iterate, the direction, the gradient).
 The right-hand side is read again for each refresh (``refresh``: a function returning it, an array or a
 parked copy; None: no refresh, except in a damped solve, which then keeps a copy of ``b``: ``m`` more).
+With the gradient by recurrence on an operator that carries ``row_passes`` (the observation table's,
+``Numerics(row_vectors=False)``), ``b=None`` keeps no vector of ``m`` at all: the passes make ``A p`` and the
+residual a piece of rows at a time, and the residual's norm is carried by recurrence between refreshes.
 """
 from __future__ import annotations
 
@@ -181,6 +184,10 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
     gradient. The returned ``x`` is in that dtype; ``anorm`` is the estimate above, ``acond`` 0."""
     if gradient not in ('recomputed', 'recurrence'):
         raise ValueError(f"gradient={gradient!r}: 'recomputed' or 'recurrence'")
+    passes = getattr(A, 'row_passes', None) if b is None else None
+    if b is None and (gradient != 'recurrence' or passes is None or refresh is None or damp):
+        raise ValueError("cgls(b=None) keeps no row-length vector: it needs gradient='recurrence', no damping, an "
+                         "operator with row_passes and refresh (the right-hand side, read a piece at a time)")
     normal = getattr(A, 'normal_product', None) if gradient == 'recurrence' else None
     rmatvec64 = getattr(A, 'rmatvec_promoted', None) if gradient == 'recurrence' else None
     A = aslinearoperator(A)
@@ -193,25 +200,40 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
     d2 = damp * damp
     var = np.zeros(0)
 
-    b = np.asarray(b)
+    if passes is not None:
+        b = refresh()
+        if b is None:
+            raise ValueError("cgls(b=None): refresh() gave no right-hand side")
+    else:
+        b = np.asarray(b)
     bnorm = sqrt(_dot(b, b))
     if refresh is None and d2 > 0:                     # a damped solve needs its true residual (see refresh)
         kept = b.copy()
         refresh = lambda: kept  # noqa: E731
     rdt = vdt if gradient == 'recurrence' else pdt        # the recurrence keeps the residual in the vectors' precision
+    r = None
     if x0 is None:
         x = np.zeros(n, dtype=vdt)
-        r = b if b.dtype == rdt else b.astype(rdt)
+        if passes is None:
+            r = b if b.dtype == rdt else b.astype(rdt)
     else:
         x = np.asarray(x0, dtype=vdt) if x0_owned and np.asarray(x0).dtype == vdt else np.array(x0, dtype=vdt)
-        r = b if b.dtype == rdt else b.astype(rdt)
-        np.subtract(r, A.matvec(x.astype(pdt, copy=False)), out=r, casting='unsafe')
+        if passes is None:
+            r = b if b.dtype == rdt else b.astype(rdt)
+            np.subtract(r, A.matvec(x.astype(pdt, copy=False)), out=r, casting='unsafe')
     del b
 
     held = {}                                          # this solve's cast buffers (the direction, the gradient)
 
-    def gradient_from_residual():
-        g = np.asarray(rmatvec64(r) if rmatvec64 is not None and r.dtype != pdt else A.rmatvec(r))
+    rr = [0.0]                                         # |r|^2 without the residual vector (passes): by recurrence
+
+    def gradient_from_residual(start=False):
+        if passes is not None:                         # the residual b - A x made a piece at a time from b's copy
+            g, rr[0] = passes.residual_gradient(None if start and x0 is None else x.astype(pdt, copy=False),
+                                                refresh(), start)
+            g = np.asarray(g)
+        else:
+            g = np.asarray(rmatvec64(r) if rmatvec64 is not None and r.dtype != pdt else A.rmatvec(r))
         g = _as_dtype(g, vdt, held, 'gradient')
         if d2 > 0:
             g -= d2 * x
@@ -219,11 +241,11 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
             constrain(g)
         return g
 
-    s = gradient_from_residual()
+    s = gradient_from_residual(start=True)
     gamma = _dot(s, s)
     arnorm = sqrt(gamma)
     p = s.copy()
-    rnorm = sqrt(_dot(r, r))
+    rnorm = sqrt(_dot(r, r)) if passes is None else sqrt(rr[0])
     anorm = 0.0
     itn, istop = 0, 0
 
@@ -248,7 +270,10 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
         pd = _as_dtype(p, pdt, held, 'direction')
         t = None
         if gradient == 'recurrence':
-            if normal is not None:
+            if passes is not None:                     # A^T A p and |A p|^2, A p never kept
+                t, qq_p = passes.normal_norm(pd)
+                q, t = None, np.asarray(t)
+            elif normal is not None:
                 q, t = normal(pd)
                 q, t = np.asarray(q), np.asarray(t)
             else:                                  # no fused product: the transpose product of q, in float64
@@ -256,7 +281,7 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
                 t = np.asarray(A.rmatvec(q.astype(np.float64, copy=False)))
         else:
             q = np.asarray(A.matvec(pd))
-        qq = _dot(q, q) + (d2 * _dot(p, p) if d2 > 0 else 0.0)
+        qq = (_dot(q, q) if q is not None else qq_p) + (d2 * _dot(p, p) if d2 > 0 else 0.0)
         if qq <= 0:
             istop = 5
             break
@@ -265,10 +290,16 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
             anorm = max(anorm, sqrt((qq - d2 * pp) / pp)) if qq > d2 * pp else anorm
         alpha = gamma / qq
         _add_scaled(x, alpha, p)
-        _sub_scaled(r, alpha, q)
+        if passes is None:
+            _sub_scaled(r, alpha, q)
+        else:
+            rr[0] = max(rr[0] - alpha * gamma, 0.0)    # |r - alpha A p|^2 = |r|^2 - alpha gamma in exact arithmetic
         del q
         refreshed = False
-        if refresh is not None and itn % REFRESH == 0:
+        if passes is not None and itn % REFRESH == 0:
+            s = gradient_from_residual()               # the residual and its gradient from b's copy (|r|^2 with them)
+            refreshed = True
+        elif refresh is not None and itn % REFRESH == 0:
             b0 = refresh()
             if b0 is not None:
                 ax = np.asarray(A.matvec(x.astype(pdt, copy=False)))
@@ -285,7 +316,7 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
             _sub_scaled(s, alpha, tv)
             if constrain is not None:
                 constrain(s)
-        else:
+        elif not (passes is not None and refreshed):
             s = gradient_from_residual()
         gamma_new = _dot(s, s)
         if t is not None and not refreshed and gamma_new > gamma:
@@ -294,7 +325,7 @@ def cgls(A, b, damp=0.0, atol=1e-6, btol=1e-6, conlim=1e8, iter_lim=None, show=F
             s = gradient_from_residual()
             gamma_new = _dot(s, s)
         del t
-        rnorm = sqrt(_dot(r, r))
+        rnorm = sqrt(_dot(r, r)) if passes is None else sqrt(rr[0])
         arnorm = sqrt(max(gamma_new, 0.0))
         test1 = rnorm / bnorm if bnorm > 0 else 0.0
         test2 = arnorm / (anorm * rnorm) if anorm > 0 and rnorm > 0 else 0.0

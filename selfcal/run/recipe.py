@@ -407,6 +407,14 @@ class Deflate(Config):
     would not fit in memory. Needs a term with ``exclude=SkySignature`` (nothing else reads the responses); not with
     ``exclude=Degenerate``, which reads the decomposition of the pattern space.
 
+    ``thread_rows``: how the setup's first pass shares the matrix's rows among its threads. ``'interleaved'`` (the
+    default): the row chunks dealt to the threads in turn, each thread keeping the response of every offset column to
+    the patterns (``8 x patterns`` bytes per offset column, per thread). ``'contiguous'``: each thread one run of
+    consecutive chunks, keeping the response of the offset columns its rows touch alone: with rows in frame order or
+    grouped by sky range (``Numerics(row_order=)``) a fraction of them, so less memory per thread for the same work.
+    The same products summed in another grouping: the setup's results differ in the last bits (deterministic for a
+    thread count).
+
     Cost: two float64 passes over the matrix with all the patterns at the start, one at the end (and
     one per snapshot); memory and per-iteration work of ``2 x 4 x patterns`` bytes per covered unknown
     with float32 products (``2 x 8`` with float64; four passes over them per iteration, six with LSQR), with :attr:`patterns_per_term` patterns per deflated term.
@@ -421,10 +429,13 @@ class Deflate(Config):
     exclude: Degenerate | None = added(None, since='2026-10')
     offsets: tuple[str, ...] | None = added(None, since='2026-10')
     direct: bool = added(True, since='2026-11')
+    thread_rows: Literal['interleaved', 'contiguous'] = added('interleaved', since='2026-11')
 
     def _validate(self):
         if not 0 <= self.order <= 16:
             raise ConfigError(f"Deflate(order={self.order}): 0 to 16")
+        if self.thread_rows not in ('interleaved', 'contiguous'):
+            raise ConfigError(f"Deflate(thread_rows={self.thread_rows!r}): 'interleaved' or 'contiguous'")
         if not isinstance(self.direct, bool):
             raise ConfigError(f"Deflate(direct={self.direct!r}): True (the patterns solved directly) or False (their "
                               "offset responses alone, the patterns left to the iterations)")
@@ -737,6 +748,19 @@ class Numerics(Config):
     product each own whole blocks, and so the sky columns of their pixels, which they sum in place: only the offset
     columns need a private buffer per thread (``threads x offset columns`` in place of ``threads x columns``). The same
     rows in another order, so the sums round differently.
+    ``row_vectors``: whether the solve keeps vectors of one value per observation (row) in memory. False (CGLS with
+    ``gradient='recurrence'``, ``row_order='sky'``, ``sc.Compute(matrix='compact', scratch=...)``): none. The
+    right-hand side goes to the scratch disk as the build makes it and stays there (memory-mapped), read a piece at a
+    time; each pass over the table makes ``A p`` or the residual ``b - A x`` a piece of rows
+    at a time; the residual's norm is carried by recurrence between the exact recomputations. What it costs: where the
+    recurrence recomputes the gradient from the residual it carries (when the gradient's norm grows, about every other
+    iteration on a large solve) this form makes ``b - A x`` from the disk copy, two makings of those rows and a read of
+    the right-hand side, so an iteration makes the rows about as often as the default ``'recomputed'`` does; the
+    iterates agree with ``gradient='recurrence'``'s to the rounding, not bit for bit; and the scratch disk holds the
+    right-hand side (8 bytes per observation while the build runs, then 4, 8 when it is not float32). What it saves: 8
+    bytes per observation in the iterations (12 with the recurrence's float64 residual) and 8 to 16 at the build's end
+    and its regrouping. Not with ``Fit(vectors='float64')`` on float32 products, which makes the products in float64 from
+    a float64 residual of one value per observation: the recipe is refused.
     The defaults are production's, so any machine reproduces production bit for bit.
     """
     threads: int = 48
@@ -747,6 +771,7 @@ class Numerics(Config):
     rmatvec_threads: int | None = None
     gradient: Literal['recomputed', 'recurrence'] = added('recomputed', since='2026-10')
     row_order: Literal['frame', 'sky'] = added('frame', since='2026-11')
+    row_vectors: bool = added(True, since='2026-11')
 
     def _validate(self):
         for k in ('threads', 'batch', 'mosaic_batch', 'coadd_batch'):
@@ -758,6 +783,9 @@ class Numerics(Config):
             raise ConfigError(f"Numerics(gradient={self.gradient!r}): 'recomputed' or 'recurrence'")
         if self.row_order not in ('frame', 'sky'):
             raise ConfigError(f"Numerics(row_order={self.row_order!r}): 'frame' or 'sky'")
+        if not self.row_vectors and (self.gradient != 'recurrence' or self.row_order != 'sky'):
+            raise ConfigError("Numerics(row_vectors=False) keeps no row-length vector: it needs gradient='recurrence' "
+                              "and row_order='sky'")
 
 
 @dataclass(frozen=True)

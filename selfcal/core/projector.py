@@ -22,6 +22,8 @@ little in the constraint and cannot carry it for the others.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
@@ -182,6 +184,36 @@ class ColumnProjector:
                 self.apply(out)
                 return out
             wrapped.rmatvec_promoted = rmatvec_promoted
+        inner_p = getattr(op, 'row_passes', None)
+        if inner_p is not None:                    # the passes that keep no row-length vector, of A P
+            def project(y):
+                if y is None:
+                    return None
+                z = np.array(y, dtype=dt, copy=True).reshape(-1)
+                self.apply(z)
+                return z
+
+            def projected(v):
+                if v is not None:
+                    self.apply(v)
+                return v
+
+            def normal_norm(y):
+                t, qq = inner_p.normal_norm(project(y))
+                return projected(np.asarray(t)), qq
+
+            def residual_gradient(y, b, start):
+                g, rr = inner_p.residual_gradient(project(y), b, start)
+                return projected(np.asarray(g)), rr
+
+            def residual_norms(y, b, gradient=False):
+                rr, bb, g = inner_p.residual_norms(project(y), b, gradient)
+                return rr, bb, projected(g)
+
+            def first_block_sums(y, b, n_first, data_rows):     # the residual of A P, the sums over A's own entries
+                return inner_p.first_block_sums(project(y), b, n_first, data_rows)
+            wrapped.row_passes = SimpleNamespace(normal_norm=normal_norm, residual_gradient=residual_gradient,
+                                                 residual_norms=residual_norms, first_block_sums=first_block_sums)
         return wrapped
 
     def mapped(self, index_map) -> 'ColumnProjector':
