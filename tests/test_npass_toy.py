@@ -334,6 +334,9 @@ def test_npass_schedule(toy, schedule):
                               'products': {name: digest(os.path.join(cal_dir, name), root) for name in sorted(expected)}}
 
 
+# ============================================================================
+# a first pass given as a cal (Passes(init=...))
+# ============================================================================
 def _datasets(path, groups):
     """``{name: array}`` of every dataset under ``groups`` of an HDF5 file."""
     out = {}
@@ -342,6 +345,67 @@ def _datasets(path, groups):
             f[g].visititems(lambda name, obj, g=g: out.__setitem__(f'{g}/{name}', obj[()])
                             if isinstance(obj, h5py.Dataset) else None)
     return out
+
+
+def test_npass_given_init(toy):
+    """``Passes(init=cal)`` takes that cal as the first pass: with the cal of a joint solve of the same recipe, the
+    SKY pass is the one the schedule makes after solving it (the same values); with another sky model (one more
+    term) it solves the recipe's sky terms given the cal's offsets; a cal whose offsets are not the recipe's
+    offset terms, or frames the run does not have, are refused before anything runs."""
+    root, _ = toy
+    field_dir = os.path.join(root, 'out', 'toy')
+    cal_dir = os.path.join(field_dir, 'calibration')
+    field = sc.Field(field_dir, ToySpectrograph(), PIX)
+
+    def compute(name):
+        return sc.Compute(os.path.join(root, f'scratch_given_{name}'), workers=2, stage=None)
+
+    def recipe(name, model):
+        return sc.Recipe(model, fit=FIT, coadd=None, numerics=NUMERICS, name=name)
+
+    def run(name, model, passes, **kw):
+        return field.calibrate(recipe(name, model), jobs=sc.Job('All'), passes=passes, compute=compute(name), **kw)
+
+    model = _model(_line())
+    run('solved', model, sc.Passes(2, order='sky_first'))
+    init = os.path.join(cal_dir, f'cal_{TAG}_All_solved.h5')
+    given = sc.Passes(2, order='sky_first', init=init)
+    result = run('given', model, given)
+    assert sorted(result.passes) == [1, 2]
+    assert not os.path.exists(os.path.join(cal_dir, f'cal_{TAG}_All_given.h5'))      # the first pass is not solved
+    groups = ('sky', 'sky_coverage', 'sky_fisher')
+    want = _datasets(os.path.join(cal_dir, f'cal_{TAG}_All_solved_pass2sky.h5'), groups)
+    got = _datasets(os.path.join(cal_dir, f'cal_{TAG}_All_given_pass2sky.h5'), groups)
+    assert sorted(got) == sorted(want) and want
+    for k in want:
+        assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k], equal_nan=True), k
+    with open(os.path.join(cal_dir, f'cal_{TAG}_All_given_npass_monitor.json')) as f:
+        assert [(r['pass'], r['type']) for r in json.load(f)] == [(1, 'given'), (2, 'sky')]
+    side = json.load(open(os.path.join(cal_dir, f'cal_{TAG}_All_given_pass2sky.h5.json')))
+    plan = str(field.plan(recipe('given', model), jobs=sc.Job('All'), passes=given, compute=compute('given')))
+    assert 'GIVEN' in plan and 'not solved' in plan
+
+    # another sky model: one more term, solved given the same offsets
+    wider = sc.Model(sky=[sc.Sky(), _line(), sc.Sky('slope', times=sc.linear(1.25, 0.5))],
+                     offsets=list(model.offsets), variables=dict(model.variables))
+    run('wider', wider, given)
+    with h5py.File(os.path.join(cal_dir, f'cal_{TAG}_All_wider_pass2sky.h5'), 'r') as f:
+        assert sorted(f['sky']) == ['continuum', 'line', 'slope']
+    wider_side = json.load(open(os.path.join(cal_dir, f'cal_{TAG}_All_wider_pass2sky.h5.json')))
+    assert wider_side['fingerprint'] != side['fingerprint']        # the pass records the recipe it solves
+
+    # refused before anything runs
+    with pytest.raises(sc.ConfigError, match='offset terms'):     # one offset term fewer than the cal holds
+        run('fewer', sc.Model(sky=[sc.Sky(), _line()], offsets=[_polynomial()],
+                              variables=dict(model.variables)), given)
+    empty = os.path.join(root, 'no_frames')
+    os.makedirs(empty, exist_ok=True)
+    with pytest.raises(sc.ConfigError, match='frames'):
+        run('elsewhere', model, given, frames=empty)
+    with pytest.raises(sc.ConfigError, match='tiles'):
+        run('tiled', model, given, tiles=sc.Tiles(grid=(1, 2)))
+    with pytest.raises(sc.ConfigError):
+        sc.Passes(2, order='sky_first', init=init, init_ignore_flags=())
 
 
 def declared_wavelength(geometry):

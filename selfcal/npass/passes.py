@@ -91,7 +91,9 @@ class PassRunner:
         return os.path.join(self.cal_dir, f"{self.stem}_pass{i}{kind}.h5")
 
     # ---- frames -------------------------------------------------------------
-    def resolve_frames(self, init_result):
+    def resolve_frames(self, init_result, cal=None):
+        """The passes' frames: each tile's (a tiled run), else those of the first pass's cal ``cal`` (default
+        ``init_result``'s), read from the run's frame directory (default the directory the cal names)."""
         spec = self.spec
         if spec.tiling is not None:
             assignment = init_result.assignment if init_result else None
@@ -118,7 +120,7 @@ class PassRunner:
                       f"first tile listed (moments must not double-count)", flush=True)
             self.all_frames = sorted({f for fs in self.tile_frames.values() for f in fs})
         else:
-            cal = init_result.cal_paths[0]
+            cal = cal or init_result.cal_paths[0]
             with h5py.File(cal, "r") as f:
                 reproj = [r.decode() if isinstance(r, bytes) else str(r) for r in f["reproj_list"][:]]
             src = spec.frames.in_place or os.path.dirname(reproj[0])

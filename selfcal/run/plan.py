@@ -114,7 +114,10 @@ class Plan:
             lines.append(f"  tiles       {self.tiles!r}")
         if self.passes is not None:
             from .schedule import schedule
-            lines.append(f"  passes      {', '.join(t.upper() for t in schedule(self.passes.n, self.passes.order))}")
+            kinds = [t.upper() for t in schedule(self.passes.n, self.passes.order)]
+            if self.passes.init is not None:
+                kinds[0] = f'GIVEN ({self.passes.init}, not solved)'
+            lines.append(f"  passes      {', '.join(kinds)}")
         for n in self.notes:
             lines.append('  note        ' + n.replace('\n', '\n' + ' ' * 14))
         return '\n'.join(lines)
@@ -577,3 +580,43 @@ def _check_passes(ctx, recipe, passes):
         if axis is not None and axis != cm.spectral_axis:
             raise ConfigError(f"Passes({name}=...): the N-pass clips group along the primary chunk map's spectral "
                               f"axis {cm.spectral_axis!r}, not {axis!r}")
+    if passes.init is not None:
+        _check_given_init(ctx, passes.init)
+
+
+def _check_given_init(ctx, path):
+    """``Passes(init=path)``: the cal exists, its frames are in the run's frame directory, and it holds the
+    offsets of the model's offset terms: one row per frame of each, over the same chunk map and functions."""
+    import h5py
+    import numpy as np
+    where = "calibrate(passes=Passes(init=...))"
+    if not os.path.isfile(path):
+        raise ConfigError(f"{where}: {path} does not exist")
+    with h5py.File(path, 'r') as f:
+        if 'reproj_list' not in f or 'offsets' not in f:
+            raise ConfigError(f"{where}: {os.path.basename(path)} is not a cal file with offsets")
+        names = [os.path.basename(r.decode() if isinstance(r, bytes) else str(r)) for r in f['reproj_list'][()]]
+        if 'offset_frame_group' in f:
+            raise ConfigError(f"{where}: {os.path.basename(path)} stores offsets shared by groups of frames; the "
+                              f"passes take per-frame offset terms only")
+        stored = sorted(f['offsets'].keys())
+        blocks = ctx.offset_model(names, log=lambda *a, **k: None).blocks
+        if len(stored) != len(blocks):
+            raise ConfigError(f"{where}: {os.path.basename(path)} holds {len(stored)} offset terms; the recipe's model "
+                              f"has {len(blocks)}")
+        for m, block in enumerate(blocks):
+            key = f'map_{m}'
+            width = (int(block.chunk_map.max()) + 1) * (block.basis.n if block.basis is not None else 1)
+            shape = f['offsets'][key].shape if key in f['offsets'] else None
+            if shape != (len(names), width):
+                raise ConfigError(f"{where}: offset term {m} of {os.path.basename(path)} is stored as {shape}; the "
+                                  f"recipe's term {m} has {width} values for each of its {len(names)} frames")
+            if 'chunk_maps' in f and key in f['chunk_maps'] \
+                    and not np.array_equal(f['chunk_maps'][key][()], block.chunk_map):
+                raise ConfigError(f"{where}: offset term {m} of {os.path.basename(path)} lies on another chunk map "
+                                  f"than the recipe's term {m}")
+    src = ctx.spec.frames.in_place
+    missing = [n for n in names if not os.path.exists(os.path.join(src, n))]
+    if missing:
+        raise ConfigError(f"{where}: {len(missing)} of the {len(names)} frames of {os.path.basename(path)} are not in "
+                          f"{src} (e.g. {missing[0]})")

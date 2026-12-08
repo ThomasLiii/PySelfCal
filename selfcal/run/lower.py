@@ -156,7 +156,8 @@ def passes_spec(passes) -> PassesSpec:
                       refit_clip=_pass_clip(refit.clip), bright_cut=refit.bright_cut,
                       min_pixels=refit.min_pixels,
                       stop_tol=float(p.stop_tol), sky_merge=p.sky_merge,
-                      keep_moments=p.keep_moments, init_ignore_flags=p.init_ignore_flags)
+                      keep_moments=p.keep_moments, init_ignore_flags=p.init_ignore_flags,
+                      init=p.init)
 
 
 def _suffix(template, name, tile='{tile}'):
@@ -309,6 +310,13 @@ def lower(field, recipe=None, *, task='cal', jobs=None, tiles=None, passes=None,
     mosaic = 'none' if coadd is None else ('full' if coadd.instrument_maps else 'no_wav')
     scratch = _scratch(field, recipe, compute, tiles, passes)
     source, frames_dir = _frame_source(field, frames, compute, scratch, tiles)
+    if passes is not None and passes.init is not None:
+        if tiles is not None:
+            raise ConfigError("calibrate(passes=Passes(init=...)): the given first pass is one cal, for a run without "
+                              "tiles")
+        if source.in_place is None:
+            raise ConfigError("calibrate(passes=Passes(init=...)): the passes read the given cal's frames in place; "
+                              "give frames=<the directory that holds them>")
     out = []
     for group in (jobs,):
         spec = RunSpec(

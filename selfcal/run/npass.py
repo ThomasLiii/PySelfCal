@@ -37,7 +37,8 @@ resumed pass reuses.
 
 The settings are a :class:`~selfcal.run.runspec.PassesSpec` (from
 :class:`~selfcal.run.schedule.Passes`). Pass 1 is the ``cal`` task on the same run (tiled when the
-run has tiles; its tiles are then also the memory tiling of every SKY and OFFSET pass); the INIT
+run has tiles; its tiles are then also the memory tiling of every SKY and OFFSET pass), or a given cal,
+not solved (``Passes(init=...)``: the passes take its offsets and its frames); the INIT
 clip and the INIT's ignored flags replace only those of the run's ``setup_lsqr`` keywords for that pass. Frames are
 re-staged per tile. Every pass damps the sky terms as the INIT does
 (:attr:`~selfcal.run.engine.RunContext.sky_damping`). The grouped clips use
@@ -84,7 +85,9 @@ def describe_schedule(spec) -> list[str]:
             if spec.tiling is not None else "single cal")
     lines = [f"npass: n={p.n}, order={p.order}, sky_merge={p.sky_merge}, stop_tol={p.stop_tol}"]
     for i, t in enumerate(sched, start=1):
-        if t == "init":
+        if t == "init" and p.init is not None:
+            lines.append(f"  pass {i}: GIVEN  the cal {p.init} (not solved: its offsets and frames)")
+        elif t == "init":
             over = f"clip {_clip(p.init_clip)}" if p.init_clip is not None else "the fit's clip"
             if p.init_ignore_flags is not None:
                 over += f", ignoring the flags {list(p.init_ignore_flags)}"
@@ -119,14 +122,19 @@ def run_npass(spec, ctx=None, *, run_calibration):
     ctx = ctx or RunContext.build(spec)
     run = PassRunner(spec, ctx)
 
-    # ---- pass 1: INIT = the cal task -------------------------------------------
+    # ---- pass 1: INIT = the cal task, or a given cal ---------------------------
     t0 = time.time()
-    init = _init_spec(spec, edges_fn=run.edges)
-    res = run_calibration(init, ctx=ctx.derive(init))
-    init_cals = list(res.cal_paths)
-    init_sky = res.sky_path
-    append_monitor(run.monitor_path, {"pass": 1, "type": "init", "products": init_cals,
-                                      "sky": init_sky, "wall_s": time.time() - t0})
+    if p.init is not None:
+        res, init_cals, init_sky = None, [p.init], p.init
+        append_monitor(run.monitor_path, {"pass": 1, "type": "given", "products": init_cals, "sky": init_sky,
+                                          "wall_s": 0.0})
+    else:
+        init = _init_spec(spec, edges_fn=run.edges)
+        res = run_calibration(init, ctx=ctx.derive(init))
+        init_cals = list(res.cal_paths)
+        init_sky = res.sky_path
+        append_monitor(run.monitor_path, {"pass": 1, "type": "init", "products": init_cals,
+                                          "sky": init_sky, "wall_s": time.time() - t0})
     if p.n == 1:
         print("[npass] n=1: done (product = the pass-1 cal).", flush=True)
         return {"products": {1: init_cals}, "final": init_sky}
@@ -135,7 +143,7 @@ def run_npass(spec, ctx=None, *, run_calibration):
                          "the N-pass solve needs the full pass-1 field for pass 2")
 
     # ---- passes >= 2 ----------------------------------------------------------
-    run.resolve_frames(res)
+    run.resolve_frames(res, cal=init_cals[0])
     products = {1: init_cals}
     prev_offsets = init_cals          # list of cals holding offsets/map_<m>
     prev_sky = init_sky
