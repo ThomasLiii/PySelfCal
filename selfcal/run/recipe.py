@@ -545,8 +545,14 @@ class Fit(Config):
     converges; CGLS carries its residual as a vector it recomputes from the data every 50 iterations and
     takes steps that vanish with the gradient, so a converged CGLS solve stays put however many
     iterations follow, where LSQR in float32 drifts. CGLS has no estimate of the condition number
-    (``conlim`` and the ``"condition"`` test never stop it). With ``vectors="float64"``, LSQR and LSMR
-    keep float64 vectors on a float32 matrix, with the products computed in float64 (slower). Every solve is recorded: in the cal file's ``solve`` group, in the
+    (``conlim`` and the ``"condition"`` test never stop it). With ``vectors="float64"`` every vector of the
+    solver is float64 on a float32 matrix, and so are the products, computed from the matrix's float32 entries
+    (slower): LSQR's and LSMR's vectors; CGLS's residual (one value per observation, which None keeps in the
+    products' precision), its starting residual and its recomputation, and the deflation's stored vectors (whose
+    arithmetic is float64 either way); the solve's record then says ``products: float64``. A float32 matrix keeps
+    the system's exact freedoms (gauges) only to its entries' rounding: float32 products cannot resolve that
+    rounding and leave the solution's part along them at zero, float64 products can, so a long solve with them may
+    move along those freedoms. Every solve is recorded: in the cal file's ``solve`` group, in the
     action's record, and its history per iteration in ``<field>/records/<cal stem>_history.npz``
     (:mod:`selfcal.core.solve_record`). ``clip``: an
     outlier clip (None, the default: no clip; a sigma or a :class:`Clip`). ``use_mask``: drop pixels flagged in the
@@ -587,6 +593,11 @@ class Fit(Config):
     :func:`~selfcal.core.solution.compute_x0_offsets_fit`) or ``'zero'`` (everything at zero). The terms'
     hard constraints (``exclude=``) are then imposed on the start. A warm start (``calibrate(start=)``)
     replaces them.
+    ``chi_squared``: write the chi-squared of the solution per sky pixel into the cal file (``sky_chi2``: the sum
+    of the squared weighted residuals of the pixel's observations, made at the end of the solve for about one
+    iteration's time; with a model weight that is the inverse noise, ``sc.Model(weight=sc.Variance(...))``, it is
+    the pixel's chi-squared, and divided by its coverage less the number of sky terms the reduced one). True by
+    default; it changes nothing else in the cal file.
     """
     iterations: int = 50
     _: KW_ONLY
@@ -609,8 +620,11 @@ class Fit(Config):
     seed: Literal['separate', 'offsets', 'zero'] = added('separate', since='2026-10')
     min_observations: int | None = added(None, since='2026-10')
     window_edge: Literal['partial', 'inside'] = added('partial', since='2026-10')
+    chi_squared: bool = added(True, since='2026-11')
 
     def _validate(self):
+        if not isinstance(self.chi_squared, bool):
+            raise ConfigError(f"Fit(chi_squared={self.chi_squared!r}): True or False")
         if self.seed not in ('separate', 'offsets', 'zero'):
             raise ConfigError(f"Fit(seed={self.seed!r}): 'separate' (every offset column at its own least-squares fit, the sky "
                               f"at zero), 'offsets' (every offset column at its frame's joint least-squares fit, the sky at zero) "

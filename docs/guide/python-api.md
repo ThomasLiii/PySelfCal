@@ -54,6 +54,7 @@ if __name__ == "__main__":                 # worker processes import this file a
 | `sc.Fit(deflate=sc.Deflate(...))` | slow large scales: solve the smooth sky patterns directly |
 | `sc.Fit(min_observations=2)`, `sc.Offsets(min_observations=2)` | leave out of the solve the sky pixels, or a term's offsets, a single observation covers |
 | `sc.Fit(window_edge='inside')` | keep in the solve only the observations whose bilinear sampling lies wholly inside the job's window, so the solve reads no detector pixel outside it (default `'partial'`: also those straddling its edge, at the share of their sampling inside) |
+| `sc.Fit(chi_squared=False)` | leave out of the cal the chi-squared of the solution per sky pixel (`sky_chi2`: the sum of the squared weighted residuals of the pixel's observations), which every calibration writes by default, for about one iteration's time |
 | `sc.Result` | the products, with readers |
 
 ### Instruments
@@ -568,11 +569,13 @@ solve has converged in floating point:
 - **LSMR** is LSQR's sibling that makes the gradient, rather than the residual, decrease monotonically.
 
 `vectors=` sets the precision of the solver's own vectors (the iterate, the directions, the residual it
-carries): `"float32"`, `"float64"`, or None for the method's own, which is float64 for CGLS and the
-products' precision (`float32=`) for LSQR and LSMR, as before. `vectors="float64"` with the default
-`float32=True` keeps float64 vectors on the float32 matrix; for LSQR and LSMR the products are then
-computed in float64 from the float32 matrix, which costs about one extra pass over it per product. The
-record of every solve says which method ran and in what precision.
+carries): `"float32"`, `"float64"`, or None for the method's own, which is float64 for CGLS (its residual in
+the products' precision) and the products' precision (`float32=`) for LSQR and LSMR, as before.
+`vectors="float64"` with the default `float32=True` keeps every vector in float64 on the float32 matrix, CGLS's
+residual included, so the products are computed in float64 from the float32 matrix, which costs about one extra
+pass over it per product; a deflation then keeps its vectors in float64. The matrix's float32 entries hold the
+system's exact freedoms (gauges) only to their rounding, which float64 products resolve: a long solve with them
+may move along those freedoms. The record of every solve says which method ran and in what precision.
 
 `seed=` sets where the iterations start. `"separate"` (the default) puts every offset unknown at its
 own least-squares fit to the data, as if every other unknown were zero (a chunk constant at the

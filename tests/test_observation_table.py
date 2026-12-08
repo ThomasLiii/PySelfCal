@@ -365,6 +365,28 @@ def test_deflation_exclusions_and_start_vectors(tmp_path, monkeypatch):
                     iter_lim=12, **kw)
 
 
+def test_float64_products(tmp_path, monkeypatch, capsys, caplog):
+    """CGLS with ``vectors='float64'`` forms its products in float64 on both storages: the table by its threaded
+    float64 transpose product, the partitioned stored matrix (no such product) in its ``rmatvec``, with a warning that
+    names the table. Both solve the same system of float32 entries, so their residuals agree to the products'
+    rounding (their sums run in different orders)."""
+    monkeypatch.setenv('SELFCAL_PARALLEL_RMATVEC', 'auto')
+    stored, compact = _both(_frames(tmp_path), partitioned=(monkeypatch, tmp_path))
+    kw = dict(ref_shape=GRID, iter_lim=30, atol=0, btol=0, conlim=0, solver='cgls', use_float32=True, n_threads=3,
+              vectors='float64', return_record=True, scratch_dir=str(tmp_path))
+    out = {}
+    for name, s in (('compact', compact), ('stored', stored)):
+        capsys.readouterr()
+        caplog.clear()
+        x, rec = apply_lsqr(s.A, s.b.copy(), active_mask=s.active_mask,
+                            num_cols_full=None if s.active_mask is None else s.active_mask.size, **kw)
+        log = capsys.readouterr().out
+        assert 'products in float64, vectors in float64' in log and rec.products == 'float64' and x.dtype == np.float64
+        assert ('no threaded float64 transpose product' in caplog.text) == (name == 'stored'), name
+        out[name] = rec.true_residual
+    np.testing.assert_allclose(out['compact'], out['stored'], rtol=1e-9)
+
+
 def test_column_norms_and_chunk_readers(tmp_path):
     """The column norms over 64M-entry chunks (one entry here, so every chunk straddles rows and blocks), the
     column squares, and the deflation's chunk reader with column spans."""
