@@ -1493,6 +1493,8 @@ def apply_lsqr(A: coo_matrix | csr_matrix | BlockCSR, b: np.ndarray,
                if not isinstance(A, ObservationTable) or A.row_order != 'sky' else
                'more than one thread' if int(n_threads) <= 1 else
                'a scratch directory to park the right-hand side in' if scratch_dir is None else
+               "the products in the matrix's precision (not vectors='float64' on float32 products, which makes them in "
+               "float64 from a float64 residual of one value per row)" if vectors == 'float64' and use_float32 else
                "no deflation, or Deflate(direct=False) (a direct deflation's start and refresh make row-length "
                "vectors)" if deflate is not None and getattr(deflate, 'direct', True) else None)
         if why is not None:

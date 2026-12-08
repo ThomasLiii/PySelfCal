@@ -141,6 +141,16 @@ def test_refusals(tmp_path):
     with pytest.raises(ValueError, match='scratch directory'):
         apply_lsqr(t.A, t.b.copy(), ref_shape=GRID, solver='cgls', use_float32=True, n_threads=3,
                    gradient='recurrence', row_vectors=False)
+    with pytest.raises(ValueError, match="vectors='float64'"):
+        apply_lsqr(t.A, t.b.copy(), ref_shape=GRID, solver='cgls', use_float32=True, n_threads=3,
+                   scratch_dir=str(tmp_path), gradient='recurrence', row_vectors=False, vectors='float64')
+    from selfcal.run.lower import solver_options
+    numerics = sc.Numerics(2, row_order='sky', gradient='recurrence', row_vectors=False)
+    with pytest.raises(sc.ConfigError, match="vectors='float64'"):
+        solver_options(sc.Recipe(sc.continuum(smooth=0.0), fit=sc.Fit(5, vectors='float64'), coadd=None,
+                                 numerics=numerics))
+    assert solver_options(sc.Recipe(sc.continuum(smooth=0.0), fit=sc.Fit(5, vectors='float64', float32=False),
+                                    coadd=None, numerics=numerics))['row_vectors'] is False
 
 
 def test_through_the_api(tmp_path):

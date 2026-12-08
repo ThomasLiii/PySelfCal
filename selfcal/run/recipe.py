@@ -759,7 +759,8 @@ class Numerics(Config):
     iterates agree with ``gradient='recurrence'``'s to the rounding, not bit for bit; and the scratch disk holds the
     right-hand side (8 bytes per observation while the build runs, then 4, 8 when it is not float32). What it saves: 8
     bytes per observation in the iterations (12 with the recurrence's float64 residual) and 8 to 16 at the build's end
-    and its regrouping.
+    and its regrouping. Not with ``Fit(vectors='float64')`` on float32 products, which makes the products in float64 from
+    a float64 residual of one value per observation: the recipe is refused.
     The defaults are production's, so any machine reproduces production bit for bit.
     """
     threads: int = 48

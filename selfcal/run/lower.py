@@ -109,6 +109,10 @@ def solver_options(recipe) -> dict:
                               f"the recipe's method is {fit.method!r}")
         out['gradient'] = recipe.numerics.gradient
     if not recipe.numerics.row_vectors:
+        if fit.vectors == 'float64' and fit.float32:
+            raise ConfigError("Numerics(row_vectors=False) makes the products in the matrix's precision, a piece of rows "
+                              "at a time; Fit(vectors='float64') on float32 products makes them in float64 from a "
+                              "float64 residual of one value per observation: set one or the other")
         out['row_vectors'] = False
     return out
 
