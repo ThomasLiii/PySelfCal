@@ -201,7 +201,7 @@ class PassRunner:
             # The offsets of every term of the model, as the solve's rows define them.
             subtract = self.frame_hook(OffsetModelSubtractor(
                 offsets_cals, self.offset_terms(frame_list, variables), variables=variables,
-                frame_names=frame_list))
+                frame_names=frame_list, detector_maps=dict(zip(self.aux_keys or (), self.det_aux or ()))))
             cc.setup_lsqr(offset_model=OffsetModel.sky_only(), grid_valid_weight=self.grid_valid,
                           oversample_factor=1,
                           sky_model=self.sky_model, det_aux=self.det_aux, aux_keys=self.aux_keys,

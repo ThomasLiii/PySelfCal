@@ -172,12 +172,12 @@ def cleanup_nvme(frames, nvme_reproj_dir):
 # parent joins it forever (seen in production 2026-09-09). All pipeline
 # pools therefore use the forkserver context (selfcal.core.shmbuf).
 # every RSS_POLL_SEC (15 s) and forces os._exit(2) once it reaches RSS_ABORT_FRACTION (85%) of MemTotal: a clean, logged exit
-# instead of a kernel OOM-kill mid-allocation with no traceback. Used by the
-# tiled build (large per-tile peak).
+# instead of a kernel OOM-kill mid-allocation with no traceback. Started by every
+# calibration unless Compute(memory_guard=False).
 # --------------------------------------------------------------------------
 RSS_POLL_SEC = 15.0
 RSS_ABORT_FRACTION = 0.85
-_RSS_STATE = {'peak_kb': 0, 'aborting': False}
+_RSS_STATE = {'peak_kb': 0, 'aborting': False, 'thread': None}
 
 
 def _read_meminfo_kb(field='MemTotal'):
@@ -246,9 +246,12 @@ def start_rss_guardrail():
     (``RssAnon`` + ``RssShmem`` from ``/proc/self/status``), its peak and ``VmRSS`` to stderr.
     Once the hard RSS reaches :data:`RSS_ABORT_FRACTION` (85%) of ``MemTotal`` it prints a
     message and exits at once with ``os._exit(2)``: a logged exit instead of a kernel OOM kill
-    with no traceback. Worker processes are not counted, and each call starts another thread.
-    The tiled ``cal`` task starts one unless ``Compute(memory_guard=False)``.
+    with no traceback. Worker processes are not counted. One thread per process: a call that finds
+    it running returns. Every calibration, plain or tiled, starts it unless
+    ``Compute(memory_guard=False)``.
     """
+    if _RSS_STATE['thread'] is not None:
+        return
     mem_total_kb = _read_meminfo_kb('MemTotal')
     abort_threshold_kb = int(mem_total_kb * RSS_ABORT_FRACTION)
     total_gb = mem_total_kb / 1024 / 1024
@@ -260,6 +263,7 @@ def start_rss_guardrail():
                          args=(mem_total_kb, abort_threshold_kb),
                          daemon=True, name='rss-guardrail')
     t.start()
+    _RSS_STATE['thread'] = t
 
 
 def rss_checkpoint(label):

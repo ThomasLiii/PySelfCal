@@ -106,8 +106,8 @@ class Compute(Config):
     ``"reuse"`` (a staging another run made) or None (read in place); ``stage_dir``: where (default
     ``<scratch>/reproj_nvme_<field name>``); ``keep_staged``: keep the copy afterwards.
     ``io_limit``: concurrent reads from the slow disk while staging. ``cache_frames``: the coadd
-    caches each corrected frame for its later passes. ``memory_guard``: end the process cleanly
-    before the machine runs out of memory (None: on for tiled runs). ``matrix``: how the solve keeps
+    caches each corrected frame for its later passes. ``memory_guard``: a calibration ends its
+    process cleanly before the machine runs out of memory (None: on). ``matrix``: how the solve keeps
     its matrix: ``"stored"`` (its entries, 8 bytes each and 8 to 12 per observation) or ``"compact"``
     (the observations the rows are made from, 16 bytes each, the rows made again at every pass with
     the build's arithmetic: the same bytes in the products, a smaller matrix for a slower pass; needs

@@ -170,6 +170,44 @@ def test_the_solves_agree(tmp_path, kw):
     np.testing.assert_allclose(rec_p.true_residual, rec_f.true_residual, rtol=1e-5)
 
 
+def _regroup_input(n_blocks, rows, num_sky, seed):
+    """``n_blocks`` frame-ordered blocks of ``rows`` rows (5 frames each, pixels drawn at random), their right-hand
+    side (float32, no zero) and an output array for it, the column bases of the frames: the arguments of
+    :func:`~selfcal.core.observations.by_sky_range`. Only the blocks reference their arrays."""
+    from selfcal.core.observations import _Block
+    rng = np.random.default_rng(seed)
+    blocks = [_Block(np.arange(5 * i, 5 * i + 5), np.linspace(0, rows, 6).astype(np.int64),
+                     rng.integers(0, num_sky, rows).astype(np.int32), rng.random(rows, dtype=np.float32),
+                     rng.random(rows, dtype=np.float32), rng.random(rows, dtype=np.float32), np.zeros(0, np.int64), 0)
+              for i in range(n_blocks)]
+    m = n_blocks * rows
+    return blocks, np.ones(m, np.float32), np.empty(m, np.float32), np.zeros((5 * n_blocks, 1), np.int64)
+
+
+def test_the_regrouping_holds_one_field_more():
+    """:func:`~selfcal.core.observations.by_sky_range` holds at most one field's array (4 bytes per row) beyond the
+    table at any time, plus counters per pixel and per range: the rows' frames, placed first, are released before the
+    next field is placed, and each old field once its new one is placed. Measured with :mod:`tracemalloc`, which numpy
+    reports its arrays to, after a first call compiles the loops."""
+    import tracemalloc
+    from selfcal.core.observations import by_sky_range
+    blocks, b, out, base = _regroup_input(2, 1000, 50, seed=0)
+    by_sky_range(blocks, b, 50, base, threads=1, out=out)
+    rows, num_sky = 500_000, 1000
+    tracemalloc.start()
+    try:
+        blocks, b, out, base = _regroup_input(4, rows, num_sky, seed=1)
+        before = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        grouped, _ = by_sky_range(blocks, b, num_sky, base, threads=1, out=out)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    field = 4 * 4 * rows
+    assert sum(g.n for g in grouped) == 4 * rows
+    assert peak - before < 1.5 * field, f"{(peak - before) / field:.2f} fields held at once"
+
+
 def test_through_the_api(tmp_path):
     """``sc.Numerics(row_order='sky')`` with ``sc.Compute(matrix='compact')`` on a camera: the cal agrees with the
     frame order's to the rounding; refused with the stored matrix and for an unknown order."""

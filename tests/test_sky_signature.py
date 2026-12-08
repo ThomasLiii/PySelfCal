@@ -275,3 +275,28 @@ def test_the_responses_alone_need_a_term_that_reads_them(tmp_path):
     with pytest.raises(sc.ConfigError, match='direct='):
         sc.Deflate(2, direct=0)
 
+
+
+def test_the_responses_with_contiguous_thread_rows(tmp_path):
+    """``Deflate(thread_rows='contiguous')``: each thread of the setup's first pass one run of consecutive row chunks,
+    keeping the response of the offset columns its rows touch alone; the exclusion and the solution agree with the
+    interleaved shares' to the rounding (the same products summed in another grouping)."""
+    t = _toy(slope_per_row=False)
+    A, b = t['A'], t['b']
+    active = np.asarray((A != 0).sum(axis=0)).ravel() > 0
+
+    def solve(deflate):
+        return apply_lsqr(A[:, active].tocsr(), b.copy(), ref_shape=t['grid'], atol=0.0, btol=0.0, conlim=0.0,
+                          damp=0.0, solver='cgls', n_threads=3, iter_lim=400, active_mask=active,
+                          num_cols_full=A.shape[1], return_record=True, scratch_dir=str(tmp_path), sky_names=('sky',),
+                          deflate=deflate, signatures=_sig(t, 1))
+    x_i, rec_i = solve(sc.Deflate(2, direct=False))
+    x_c, rec_c = solve(sc.Deflate(2, direct=False, thread_rows='contiguous'))
+    [info_i] = json.loads(rec_i.deflation)['signature_exclusions']
+    [info_c] = json.loads(rec_c.deflation)['signature_exclusions']
+    assert info_c['directions'] == info_i['directions'] == 2
+    assert np.allclose(info_c['singular_values'], info_i['singular_values'], rtol=1e-10, atol=0.0)
+    assert info_c['constraint_held'] < 1e-10
+    assert np.abs(x_c - x_i).max() < 1e-6 * np.abs(x_i).max()
+    with pytest.raises(sc.ConfigError, match='thread_rows'):
+        sc.Deflate(thread_rows='round')

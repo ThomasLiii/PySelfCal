@@ -699,6 +699,16 @@ class Watch:
                                "and gradient are not computed (NaN in the history); a stop rule on them never holds")
             return math.nan, math.nan
         from .cgls import _run
+        passes = getattr(self._op, 'row_passes', None)
+        if passes is not None:                       # no row-length vector: the residual made a piece at a time
+            rr, _bb, g = passes.residual_norms(x, b, gradient)
+            del b
+            if not gradient:
+                return sqrt(rr), math.nan
+            gg = 0.0
+            for v in _run(partial(_gradient_part, g, x, self.damp * self.damp), _spans(g.shape[0])):
+                gg += v
+            return sqrt(rr), sqrt(gg)
         ax = self._op.matvec(x)
         # the blocks in the vector threads, their sums added in block order (the same sum as one loop)
         rr = 0.0

@@ -332,3 +332,48 @@ def test_npass_schedule(toy, schedule):
                 assert f.attrs['damp_weights'].tolist() == want
     digests[schedule.name] = {'schedule': ['init'] + ['sky' if t == 'sky' else 'offset' for t in schedule.pass_types],
                               'products': {name: digest(os.path.join(cal_dir, name), root) for name in sorted(expected)}}
+
+
+def _datasets(path, groups):
+    """``{name: array}`` of every dataset under ``groups`` of an HDF5 file."""
+    out = {}
+    with h5py.File(path, 'r') as f:
+        for g in groups:
+            f[g].visititems(lambda name, obj, g=g: out.__setitem__(f'{g}/{name}', obj[()])
+                            if isinstance(obj, h5py.Dataset) else None)
+    return out
+
+
+def declared_wavelength(geometry):
+    """The toy wavelength map as a detector map the model declares (the instrument's own is ``wavelength``)."""
+    return toy_wavelength()
+
+
+def test_npass_sky_pass_instrument_map_in_offsets(toy):
+    """A schedule whose offset terms' functions read an instrument detector map (the wavelength, resolved to the
+    instrument's key) runs its SKY pass, and gives the products of the same model reading an identical map it
+    declares: the joint solve and the SKY pass alike."""
+    root, _ = toy
+    field_dir = os.path.join(root, 'out', 'toy')
+    cal_dir = os.path.join(field_dir, 'calibration')
+    field = sc.Field(field_dir, ToySpectrograph(), PIX)
+
+    def model(of, variables):
+        poly = sc.Offsets('poly', on='column', n=2,
+                          basis=sc.Function(band_shapes, of=of, degree=2, lo=1.0, hi=1.5))
+        return sc.Model(sky=[sc.Sky(), _line()], offsets=[poly, sc.Offsets('scalar', on='detector')],
+                        variables=variables)
+
+    def run(name, m):
+        return field.calibrate(sc.Recipe(m, fit=FIT, coadd=None, numerics=NUMERICS, name=name), jobs=sc.Job('All'),
+                               passes=sc.Passes(2, order='sky_first'),
+                               compute=sc.Compute(os.path.join(root, f'scratch_wl_{name}'), workers=2, stage=None))
+
+    run('wl_declared', model('wl', {'wl': sc.DetectorMap(declared_wavelength)}))
+    run('wl_instrument', model('wavelength', {}))
+    for suffix, groups in (('', ('sky', 'offsets')), ('_pass2sky', ('sky', 'sky_coverage', 'sky_fisher'))):
+        want = _datasets(os.path.join(cal_dir, f'cal_{TAG}_All_wl_declared{suffix}.h5'), groups)
+        got = _datasets(os.path.join(cal_dir, f'cal_{TAG}_All_wl_instrument{suffix}.h5'), groups)
+        assert sorted(got) == sorted(want) and want
+        for k in want:
+            assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k], equal_nan=True), (suffix, k)
