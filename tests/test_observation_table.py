@@ -466,3 +466,29 @@ def test_through_the_api(tmp_path, edge):
 if __name__ == '__main__':
     import sys
     sys.exit(pytest.main([__file__, '-x', '-q']))
+
+
+def test_bincount_pieces_give_the_full_length_sums():
+    """Each batch's sums added over the columns it touches leave the accumulator with the bytes of a full-length
+    bincount added to it: segments with and without entries, weights with -0.0 and NaN, integer counts."""
+    from selfcal.core.system import _add_pieces, _bincount_pieces
+    rng = np.random.default_rng(7)
+    n, edges = 1_000, [0, 300, 600, 900, 1_000]
+    start = rng.normal(size=n)
+    start[::17] = 0.0
+    for trial in range(20):
+        k = int(rng.integers(0, 400))
+        cols = np.concatenate([rng.integers(310, 380, k), rng.integers(905, 990, k // 3)]).astype(np.int32)
+        rng.shuffle(cols)
+        w = rng.normal(size=cols.size)
+        if cols.size:
+            w[rng.integers(0, cols.size, 3)] = -0.0
+            if trial % 5 == 0:
+                w[0] = np.nan
+        for weights, seg in ((w, edges), (w, None), (None, edges)):
+            full = start.copy() if weights is not None else np.zeros(n, dtype=np.int64)
+            piece = full.copy()
+            np.add(full, np.bincount(cols, weights=weights, minlength=n), out=full)
+            _add_pieces(piece, _bincount_pieces(cols, weights, seg))
+            assert np.array_equal(full.view(np.uint64 if full.dtype == np.float64 else np.int64),
+                                  piece.view(np.uint64 if piece.dtype == np.float64 else np.int64))
