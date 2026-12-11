@@ -303,7 +303,7 @@ def _prep_lsqr(task_params):
 
         unique_rows, new_row_indices = np.unique(sub_rows, return_inverse=True)
         sub_rows = new_row_indices.astype(np.int32)
-        sub_cols = sub_cols.astype(np.int32)
+        sub_cols = sub_cols.astype(task_params.get('col_dtype', np.int32))
         sub_data_vec = sub_data_vec.astype(np.float32)
         sub_b = sub_b[unique_rows]
 
@@ -522,7 +522,8 @@ def _prep_lsqr_batch_worker(batch_params):
             # arrays instead of ~3x the whole batch). Byte-identical to the
             # concatenate path: same arrays, same order, raw dtype bytes.
             # Row/col/data dtypes are uniform across subframes
-            # (int32/int32/float32, see _prep_lsqr's final casts); b's dtype
+            # (int32/int32 or int64 (col_dtype)/float32, see _prep_lsqr's
+            # final casts); b's dtype
             # varies (f32/f64 with reg rows) so it stays on the SHM path.
             spill_paths = [os.path.join(spill_dir,
                                         f'b{batch_id:05d}_{k}.bin')
