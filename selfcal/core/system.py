@@ -457,6 +457,23 @@ def _compaction(pixel_counts, drop_cols, constraint_blocks, total_cols, alloc):
     return active_mask, col_map, n_active
 
 
+#: the most columns a system can have: the matrix build keeps column ids as 32-bit integers (the batches, their
+#: spill files, the stored matrix's indices)
+MAX_COLUMNS = 2**31
+
+
+def check_columns(total_cols, num_sky_blocks, num_sky):
+    """Refuse a system whose columns do not fit the matrix build's 32-bit column ids: ``total_cols`` columns
+    (``num_sky_blocks`` sky terms of ``num_sky`` reference pixels each, then the offsets) need ids up to
+    ``total_cols - 1``. Beyond :data:`MAX_COLUMNS` the ids would wrap and every sum over them would be wrong."""
+    if int(total_cols) > MAX_COLUMNS:
+        sky = int(num_sky_blocks) * int(num_sky)
+        raise ValueError(
+            f"{int(total_cols):,} columns ({int(num_sky_blocks)} sky terms x {int(num_sky):,} reference pixels, then "
+            f"{int(total_cols) - sky:,} offset columns): the matrix build keeps column ids as 32-bit integers, which "
+            f"allow at most {MAX_COLUMNS:,} columns. Fit fewer sky terms or use a smaller reference grid.")
+
+
 def _float32_exact(p) -> bool:
     """Whether every value of ``p`` is exactly a float32 (the right-hand side is then kept in float32)."""
     return p.dtype == np.float32 or p.size == 0 or np.array_equal(p, p.astype(np.float32).astype(np.float64))
@@ -884,6 +901,12 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
         Named tuple ``(A, b, pixel_counts, pixel_fisher, pixel_cross,
         active_mask, pixel_spill)``. Returns ``(None, None)`` instead when no
         valid data is found in any subframe.
+
+    Raises
+    ------
+    ValueError
+        When the system has more columns than the 32-bit column ids hold
+        (:func:`check_columns`), before any frame is read.
     """
     # Mutable-default normalization: an empty ignore_list means "ignore nothing".
     if ignore_list is None:
@@ -1116,6 +1139,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     num_chunks_list = layout.num_chunks_list
     col_bases = layout.col_bases
     total_cols = layout.total_cols
+    check_columns(total_cols, num_sky_blocks, num_sky)
 
     if any_det_groups:
         logger.info(f"Grouped offsets: {num_frames} frames -> groups {num_offset_groups_list}")
