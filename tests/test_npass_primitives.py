@@ -225,3 +225,17 @@ def test_fixed_sky_system_fits_the_offsets_alone(tmp_path):
     assert 0.8 * noise < rnorm < 1.1 * noise, (rnorm, noise)                 # the offsets, down to the noise
     rnorm_raw, _ = fixed_sky_fit(paths, sky_model, bc_det, col, basis, coord, None)   # the sky NOT subtracted
     assert rnorm_raw > 20 * noise, (rnorm_raw, noise)
+
+
+@pytest.mark.parametrize("J", [2, 4])
+def test_solve_pixels_is_the_same_in_any_chunk(tmp_path, J):
+    """The per-pixel solve builds and solves the normal matrices a chunk of pixels at a time: every chunk size gives
+    the same solution, to the bit (each pixel's matrix and its eigen-solve are its own)."""
+    paths, bc_det, _, sky_model = _make_frames(str(tmp_path), np.random.default_rng(21 + J), J)
+    r = _setup(paths, sky_model, bc_det)
+    num_sky = REF[0] * REF[1]
+    args = (r.pixel_fisher, r.pixel_cross, r.pixel_rhs, r.pixel_counts, num_sky, J)
+    whole = solve_pixels(*args, damp_weights=[1e-3] * J)
+    assert np.count_nonzero(whole) > 0
+    for chunk in (1, 37, num_sky - 1):
+        np.testing.assert_array_equal(solve_pixels(*args, damp_weights=[1e-3] * J, chunk=chunk), whole)

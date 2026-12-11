@@ -138,33 +138,39 @@ def solve_pixels(pixel_fisher, pixel_cross, pixel_rhs, pixel_counts, num_sky, nu
     is what an iterative solve from zero converges to there; a well-determined pixel is solved exactly.
 
     Returns the block-stacked solution, ``(J*num_sky,)`` float64 (block j at
-    ``[j*num_sky:(j+1)*num_sky]``), 0 where a pixel has no data."""
+    ``[j*num_sky:(j+1)*num_sky]``), 0 where a pixel has no data.
+
+    The normal matrices are built ``chunk`` pixels at a time, so the solve holds one chunk's
+    ``chunk x J x J`` matrices beside the sums and the solution, not the whole grid's."""
     J = int(num_sky_blocks)
     if not isinstance(pixel_cross, dict):
         pixel_cross = {(0, 1): np.asarray(pixel_cross)} if J > 1 else {}
     dw = list(damp_weights) if damp_weights is not None else [0.0] * J
-    M = np.zeros((num_sky, J, J), dtype=np.float64)
-    for j in range(J):
-        M[:, j, j] = np.asarray(pixel_fisher[j * num_sky:(j + 1) * num_sky], dtype=np.float64)
-        if dw[j] and dw[j] > 0:
-            M[:, j, j] += float(dw[j]) * np.asarray(pixel_counts[j * num_sky:(j + 1) * num_sky], dtype=np.float64)
-    for (i, j), c in pixel_cross.items():
-        M[:, i, j] = c
-        M[:, j, i] = c
-    rhs = np.stack([np.asarray(pixel_rhs[j * num_sky:(j + 1) * num_sky], dtype=np.float64) for j in range(J)],
-                   axis=1)
-    x = np.zeros((num_sky, J), dtype=np.float64)
+    x = np.zeros((J, num_sky), dtype=np.float64)
     for s in range(0, num_sky, chunk):
         e = min(num_sky, s + chunk)
-        idx = s + np.nonzero(np.any(M[s:e] != 0, axis=(1, 2)))[0]
+        M = np.zeros((e - s, J, J), dtype=np.float64)
+        for j in range(J):
+            M[:, j, j] = np.asarray(pixel_fisher[j * num_sky + s:j * num_sky + e], dtype=np.float64)
+            if dw[j] and dw[j] > 0:
+                M[:, j, j] += float(dw[j]) * np.asarray(pixel_counts[j * num_sky + s:j * num_sky + e],
+                                                        dtype=np.float64)
+        for (i, j), c in pixel_cross.items():
+            c = np.asarray(c)
+            M[:, i, j] = c[s:e] if c.ndim else c
+            M[:, j, i] = c[s:e] if c.ndim else c
+        idx = np.nonzero(np.any(M != 0, axis=(1, 2)))[0]
         if idx.size == 0:
             continue
+        rhs = np.stack([np.asarray(pixel_rhs[j * num_sky + s:j * num_sky + e], dtype=np.float64)[idx]
+                        for j in range(J)], axis=1)
         w, V = np.linalg.eigh(M[idx])                               # ascending eigenvalues, V[:, :, k]
+        del M
         keep = w > rcond * w[:, -1:]
         inv = np.where(keep, 1.0 / np.where(keep, w, 1.0), 0.0)
-        proj = np.einsum('nik,ni->nk', V, rhs[idx])                 # V^T rhs
-        x[idx] = np.einsum('nik,nk->ni', V, inv * proj)
-    return x.T.reshape(-1)
+        proj = np.einsum('nik,ni->nk', V, rhs)                      # V^T rhs
+        x[:, s + idx] = np.einsum('nik,nk->ni', V, inv * proj).T
+    return x.reshape(-1)
 
 
 def pixel_chi_squared(x, pixel_fisher, pixel_cross, pixel_rhs, pixel_counts, num_sky, num_sky_blocks):
