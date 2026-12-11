@@ -233,6 +233,38 @@ def _range_ids(cols_full, full_cuts):
     return rid
 
 
+def _bincount_pieces(cols, weights=None, edges=None):
+    """``np.bincount(cols, weights)`` as pieces ``[(lo, sums)]``: one per segment ``[edges[k], edges[k + 1])`` of the
+    column space that holds entries (``edges`` None: one segment), each over its entries' columns from the smallest to
+    the largest, ``sums[i]`` the sum at column ``lo + i``.
+
+    Added into an accumulator at their ``lo`` (:func:`_add_pieces`), the pieces leave in it the bytes that adding the
+    full-length ``np.bincount(cols, weights, minlength=len(accumulator))`` would: each column's sum is over the same
+    entries in the same order, and a column no piece reaches would have received an exact zero, which changes no sum
+    (a bincount's sums start at ``+0.0``, so no accumulated value is ``-0.0``). The pieces cost the span of the
+    columns the entries touch, where the full-length bincount allocates, zeroes and adds the whole column space."""
+    pieces = []
+    for a, b in ([(None, None)] if edges is None else zip(edges[:-1], edges[1:])):
+        if a is None:
+            c, w = cols, weights
+        else:
+            m = (cols >= a) & (cols < b)
+            c = cols[m]
+            w = None if weights is None else weights[m]
+        if c.size == 0:
+            continue
+        lo = int(c.min())
+        pieces.append((lo, np.bincount(c - lo, weights=w, minlength=int(c.max()) - lo + 1)))
+    return pieces
+
+
+def _add_pieces(target, pieces):
+    """Adds :func:`_bincount_pieces`' pieces into ``target`` in place, in their order."""
+    for lo, sums in pieces:
+        part = target[lo:lo + sums.size]
+        np.add(part, sums, out=part)
+
+
 def _scatter_block_split(rows_local, cols_arr, data_arr, num_rows, layout,
                          col_map, csr_data, csr_indices, ip_all, n_cols, drop_cols=None, first_offset=None):
     """Place one STORAGE BLOCK (a spill batch, or one constraint block) into
@@ -1385,10 +1417,11 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     # rhs) write DISJOINT accumulators and only read the batch arrays, so
     # each family runs in its own thread consuming an ordered queue fed in
     # as_completed order: every family's f64 `+=` chain sees exactly the
-    # batch sequence it sees today (the order-sensitive part), families
-    # never interact, and np.bincount releases the GIL. The statements in
-    # the family functions are the previous loop body verbatim (np.add with
-    # out= is the same ufunc `+=` invokes).
+    # batch sequence (the order-sensitive part), families never interact,
+    # and np.bincount releases the GIL. Each batch is added over the columns
+    # it touches (_bincount_pieces / _add_pieces), not through full-length
+    # arrays: per batch the cost follows the batch's span of the field, and
+    # the accumulators get the same bytes.
     # ----------------------------------------------------------------
     import queue as _queue
 
@@ -1403,14 +1436,20 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     _counts_fold_q = None   # created with the family threads below
     _fisher_fold_q = None
 
+    # Each batch's sums are added over the columns it touches, one piece per sky block and one for the offsets
+    # (_bincount_pieces): the same bytes as a full-length bincount over the column space, at the cost of the batch's
+    # own span of it.
+    _col_edges = [j * num_sky for j in range(num_sky_blocks + 1)]
+    if total_cols > _col_edges[-1]:
+        _col_edges.append(total_cols)
+
     def _counts_work(batch_id, result, _b_rows, _b_cols):
-        _cnt = np.bincount(_b_cols, minlength=total_cols)
+        _cnt = _bincount_pieces(_b_cols, edges=_col_edges)
         if _want_split:
-            # Per-range entry totals for the partitioned layout, read off the
-            # histogram above: summing it over the range cuts is exactly the
-            # number of entries this batch spilled into each range.
-            range_nnz_per_batch[batch_id] = np.add.reduceat(
-                _cnt, _full_cuts[:-1]).astype(np.int64)
+            # Per-range entry totals for the partitioned layout: the number of
+            # entries this batch spilled into each range of the cuts.
+            range_nnz_per_batch[batch_id] = np.bincount(
+                _range_ids(_b_cols, _full_cuts), minlength=len(_full_cuts) - 1).astype(np.int64)
         # Per-batch row nnz over LOCAL row ids (0..num_rows-1). We
         # add the global row offsets later (batch_row_starts, cumulative across
         # batches). Keeping this batch-local is what lets the placement
@@ -1425,8 +1464,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                                              _b_rows, _b_cols))
 
     def _fisher_work(_b_cols, _b_data):
-        return np.bincount(_b_cols, weights=_b_data.astype(np.float64) ** 2,
-                           minlength=total_cols)
+        return _bincount_pieces(_b_cols, _b_data.astype(np.float64) ** 2, _col_edges)
 
     def _acc_fisher(batch_id, result, _b_rows, _b_cols, _b_data, _b_b):
         _fisher_fold_q.put(_fisher_ex.submit(_fisher_work, _b_cols, _b_data))
@@ -1470,12 +1508,11 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
         _masks, _rowvals, _b_rows, _b_cols, _b_data = item
         for (ii, jj) in pairs:
             _m_j = _masks[jj]
-            pixel_cross[(ii, jj)] += np.bincount(
+            _add_pieces(pixel_cross[(ii, jj)], _bincount_pieces(
                 _b_cols[_m_j] - jj * num_sky,
                 weights=_b_data[_m_j].astype(np.float64)
                         * _rowvals[ii][_b_rows[_m_j]],
-                minlength=num_sky,
-            )
+            ))
 
     def _acc_rhs(batch_id, result, _b_rows, _b_cols, _b_data, _b_b):
         # RHS moments: pair each sky entry (w*G_j) with its row's
@@ -1483,15 +1520,15 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
         _rowb = np.asarray(_b_b, dtype=np.float64)[_b_rows]
         _sky = _b_cols < num_sky_blocks * num_sky
         _blocks = pixel_rhs[:num_sky_blocks * num_sky]
-        np.add(_blocks, np.bincount(
+        _add_pieces(_blocks, _bincount_pieces(
             _b_cols[_sky],
             weights=_b_data[_sky].astype(np.float64) * _rowb[_sky],
-            minlength=num_sky_blocks * num_sky,
-        ), out=_blocks)
+            edges=_col_edges[:num_sky_blocks + 1],
+        ))
         # Σ (w v)² per pixel, after the blocks: each observation by its entry in the first sky term
         _first = _b_cols < num_sky
         _squares = pixel_rhs[num_sky_blocks * num_sky:]
-        np.add(_squares, np.bincount(_b_cols[_first], weights=_rowb[_first] ** 2, minlength=num_sky), out=_squares)
+        _add_pieces(_squares, _bincount_pieces(_b_cols[_first], weights=_rowb[_first] ** 2))
 
     _families = [_acc_counts, _acc_fisher]
     if pixel_cross is not None:
@@ -1531,13 +1568,11 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     _fold_threads = [
         threading.Thread(target=_fold_loop,
                          args=(_counts_fold_q,
-                               lambda r: np.add(pixel_counts, r,
-                                                out=pixel_counts)),
+                               lambda r: _add_pieces(pixel_counts, r)),
                          name='collate-counts-fold', daemon=True),
         threading.Thread(target=_fold_loop,
                          args=(_fisher_fold_q,
-                               lambda r: np.add(pixel_fisher, r,
-                                                out=pixel_fisher)),
+                               lambda r: _add_pieces(pixel_fisher, r)),
                          name='collate-fisher-fold', daemon=True),
     ]
 
