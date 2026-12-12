@@ -492,3 +492,18 @@ def test_bincount_pieces_give_the_full_length_sums():
             _add_pieces(piece, _bincount_pieces(cols, weights, seg))
             assert np.array_equal(full.view(np.uint64 if full.dtype == np.float64 else np.int64),
                                   piece.view(np.uint64 if piece.dtype == np.float64 else np.int64))
+
+
+def test_a_system_past_the_column_ids_is_refused(tmp_path):
+    """The matrix build keeps column ids as 32-bit integers: a system with more than 2**31 columns is refused before
+    any frame is read (here 3 sky terms on a 28,000 x 28,000 grid: 2.35e9 sky columns), and its message gives the
+    count; one that fits is built."""
+    from selfcal.core.system import MAX_COLUMNS, check_columns
+    paths = _frames(tmp_path)
+    terms = SkyModel(components=(SkyComponent('continuum'), SkyComponent('second'), SkyComponent('third')))
+    with pytest.raises(ValueError, match='32-bit'):
+        setup_lsqr(paths, (28_000, 28_000), **_common(sky_model=terms))
+    check_columns(MAX_COLUMNS, 1, MAX_COLUMNS)
+    with pytest.raises(ValueError, match=f'{MAX_COLUMNS + 1:,} columns'):
+        check_columns(MAX_COLUMNS + 1, 1, MAX_COLUMNS)
+    assert setup_lsqr(paths, GRID, **_common(sky_model=terms)).A is not None
