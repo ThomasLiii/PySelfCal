@@ -229,7 +229,7 @@ def _range_ids(cols_full, full_cuts):
     (``T - 1`` vectorised comparisons — much cheaper than a searchsorted)."""
     rid = np.zeros(cols_full.shape[0], dtype=np.uint8)
     for t in range(1, len(full_cuts) - 1):
-        rid += (cols_full >= np.int32(full_cuts[t]))
+        rid += (cols_full >= cols_full.dtype.type(full_cuts[t]))
     return rid
 
 
@@ -457,21 +457,30 @@ def _compaction(pixel_counts, drop_cols, constraint_blocks, total_cols, alloc):
     return active_mask, col_map, n_active
 
 
-#: the most columns a system can have: the matrix build keeps column ids as 32-bit integers (the batches, their
-#: spill files, the stored matrix's indices)
+#: the most columns a system with 32-bit column ids can have (the batches, their spill files, the stored matrix's
+#: indices); a setup that builds no matrix (``moments_only``) takes more, with 64-bit ids (:func:`column_dtype`)
 MAX_COLUMNS = 2**31
 
 
-def check_columns(total_cols, num_sky_blocks, num_sky):
+def column_dtype(total_cols):
+    """The integer type of the batches' column ids for a system of ``total_cols`` columns: ``int32`` up to
+    :data:`MAX_COLUMNS` columns, ``int64`` beyond."""
+    return np.int32 if int(total_cols) <= MAX_COLUMNS else np.int64
+
+
+def check_columns(total_cols, num_sky_blocks, num_sky, wide=False):
     """Refuse a system whose columns do not fit the matrix build's 32-bit column ids: ``total_cols`` columns
     (``num_sky_blocks`` sky terms of ``num_sky`` reference pixels each, then the offsets) need ids up to
-    ``total_cols - 1``. Beyond :data:`MAX_COLUMNS` the ids would wrap and every sum over them would be wrong."""
-    if int(total_cols) > MAX_COLUMNS:
+    ``total_cols - 1``. Beyond :data:`MAX_COLUMNS` the ids would wrap and every sum over them would be wrong.
+    ``wide``: the setup builds no matrix (``moments_only``); its batches then carry 64-bit column ids
+    (:func:`column_dtype`) and any number of columns is accepted."""
+    if int(total_cols) > MAX_COLUMNS and not wide:
         sky = int(num_sky_blocks) * int(num_sky)
         raise ValueError(
             f"{int(total_cols):,} columns ({int(num_sky_blocks)} sky terms x {int(num_sky):,} reference pixels, then "
             f"{int(total_cols) - sky:,} offset columns): the matrix build keeps column ids as 32-bit integers, which "
-            f"allow at most {MAX_COLUMNS:,} columns. Fit fewer sky terms or use a smaller reference grid.")
+            f"allow at most {MAX_COLUMNS:,} columns. Fit fewer sky terms or use a smaller reference grid (a setup "
+            f"that builds no matrix, moments_only, takes more).")
 
 
 def _float32_exact(p) -> bool:
@@ -906,7 +915,9 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     ------
     ValueError
         When the system has more columns than the 32-bit column ids hold
-        (:func:`check_columns`), before any frame is read.
+        (:func:`check_columns`), before any frame is read; with
+        ``moments_only`` (no matrix) the batches carry 64-bit column ids
+        instead and any number of columns is accepted.
     """
     # Mutable-default normalization: an empty ignore_list means "ignore nothing".
     if ignore_list is None:
@@ -1139,7 +1150,8 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
     num_chunks_list = layout.num_chunks_list
     col_bases = layout.col_bases
     total_cols = layout.total_cols
-    check_columns(total_cols, num_sky_blocks, num_sky)
+    check_columns(total_cols, num_sky_blocks, num_sky, wide=moments_only)
+    col_dtype = column_dtype(total_cols)
 
     if any_det_groups:
         logger.info(f"Grouped offsets: {num_frames} frames -> groups {num_offset_groups_list}")
@@ -1184,6 +1196,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
         'layer_names': tuple(variables.layers),
         'derived_variables': dict(variables.derived) or None,
         'frame_functions': dict(variables.frame_functions) or None,
+        'col_dtype': col_dtype,
     }
 
     # Move large arrays to shared memory so forked processes can access them
@@ -1661,7 +1674,7 @@ def setup_lsqr(file_list: list[str], ref_shape: tuple[int, int],
                     fr, fc, fd = result['files']
                     batch_results[batch_id] = {
                         'rows': np.memmap(fr, dtype=np.int32, mode='r'),
-                        'cols': np.memmap(fc, dtype=np.int32, mode='r'),
+                        'cols': np.memmap(fc, dtype=col_dtype, mode='r'),
                         'data': np.memmap(fd, dtype=np.float32, mode='r'),
                         'b':    _read_shm(shm_infos[0]),
                         'num_rows': result['num_rows'],

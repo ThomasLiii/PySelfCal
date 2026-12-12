@@ -269,3 +269,29 @@ def test_moments_only_is_the_matrix_builds_pixel_state(tmp_path, J):
         assert set(full.pixel_cross) == set(only.pixel_cross)
         for k in full.pixel_cross:
             assert full.pixel_cross[k].tobytes() == only.pixel_cross[k].tobytes(), k
+
+
+@pytest.mark.parametrize("spill", [False, True])
+def test_moments_only_with_64_bit_column_ids_is_the_same(tmp_path, monkeypatch, spill):
+    """A setup that builds no matrix accepts more columns than 32-bit ids hold: its batches then carry 64-bit column
+    ids (``column_dtype``), in memory or in the spill files, and the pixel state is the same, byte for byte. The limit
+    is lowered here so a small system takes that path; a setup that builds the matrix is still refused."""
+    from selfcal.core import system
+    rng = np.random.default_rng(11)
+    paths, bc_det, _, sky_model = _make_frames(str(tmp_path), rng, 4, n_frames=40)
+    kw = dict(sky_rhs_moments=True, chunk_maps=[], sky_model=sky_model, det_aux=[bc_det, np.full(DET, 0.03)],
+              max_workers=2, batch_size=20, apply_mask=True, apply_weight=True, outlier_thresh=100.0)
+    if spill:
+        kw['batch_spill_dir'] = str(tmp_path / 'spill')
+    narrow = setup_lsqr(paths, REF, moments_only=True, **kw)
+    monkeypatch.setattr(system, 'MAX_COLUMNS', 10)
+    assert system.column_dtype(4 * REF[0] * REF[1]) is np.int64
+    wide = setup_lsqr(paths, REF, moments_only=True, **kw)
+    for name in ("pixel_counts", "pixel_fisher", "pixel_rhs"):
+        a, b = getattr(narrow, name), getattr(wide, name)
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), name
+    assert set(narrow.pixel_cross) == set(wide.pixel_cross)
+    for k in narrow.pixel_cross:
+        assert narrow.pixel_cross[k].tobytes() == wide.pixel_cross[k].tobytes(), k
+    with pytest.raises(ValueError, match='32-bit'):
+        setup_lsqr(paths, REF, **kw)
