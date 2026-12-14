@@ -359,10 +359,12 @@ class Deflate(Config):
     (hundreds to thousands of iterations when the offsets also absorb gradients, as a per-chunk slope
     does). With a Deflate, the solve takes, for each sky term, the patterns ``f_a(x) f_b(y)`` for
     ``a, b = 0 ... order`` over the bounding box of the term's covered pixels (``basis="cosine"``:
-    ``cos(pi a u)``, ``u`` from 0 to 1 across the box; ``"polynomial"``: Legendre polynomials), plus the
-    polynomials of degree at most 2, each with the offsets that absorb it best (computed from the system:
-    any offset model), solves the least squares along them directly, and runs the iterations on the
-    rest of the unknowns only. The solution is the same least-squares solution as without; the
+    ``cos(pi a u)``, ``u`` from 0 to 1 across the box; ``"polynomial"``: Legendre polynomials ``P_a(2 u - 1)``;
+    ``total=True``: only those with ``a + b <= order``, with the polynomial basis the polynomials of total degree
+    at most ``order``), plus the polynomials of degree at most 2 they do not contain, each with the offsets that
+    absorb it best (computed from the system: any offset model), solves the least squares along them directly,
+    and runs the iterations on the rest of the unknowns only. The solution is the same least-squares solution
+    as without; the
     iterations it takes are fewer when those patterns are what is slow. ``terms``: the sky terms to
     deflate (None: all). ``storage``: the precision the deflation's two vector sets are kept in (None: the
     products', ``Fit(float32=)``; ``"float64"``: always float64, twice the memory and projection traffic with
@@ -430,10 +432,14 @@ class Deflate(Config):
     offsets: tuple[str, ...] | None = added(None, since='2026-10')
     direct: bool = added(True, since='2026-11')
     thread_rows: Literal['interleaved', 'contiguous'] = added('interleaved', since='2026-11')
+    total: bool = added(False, since='2026-12')
 
     def _validate(self):
         if not 0 <= self.order <= 16:
             raise ConfigError(f"Deflate(order={self.order}): 0 to 16")
+        if not isinstance(self.total, bool):
+            raise ConfigError(f"Deflate(total={self.total!r}): True (order bounds a + b) or False (order bounds each "
+                              "of a and b)")
         if self.thread_rows not in ('interleaved', 'contiguous'):
             raise ConfigError(f"Deflate(thread_rows={self.thread_rows!r}): 'interleaved' or 'contiguous'")
         if not isinstance(self.direct, bool):
@@ -462,12 +468,13 @@ class Deflate(Config):
 
     @property
     def patterns_per_term(self) -> int:
-        """The patterns of each deflated sky term: ``(order + 1)^2`` products, plus the polynomials of
-        degree at most 2 they do not contain."""
+        """The patterns of each deflated sky term: ``(order + 1)^2`` products (``(order + 1)(order + 2) / 2``
+        with ``total=True``), plus the polynomials of degree at most 2 they do not contain."""
         k = int(self.order)
+        inside = (lambda a, c: a + c <= k) if self.total else (lambda a, c: a <= k and c <= k)
         extra = [(a, c) for a in range(3) for c in range(3 - a) if (a, c) != (0, 0)
-                 and not (self.basis == 'polynomial' and a <= k and c <= k)]
-        return (k + 1) ** 2 + len(extra)
+                 and not (self.basis == 'polynomial' and inside(a, c))]
+        return ((k + 1) * (k + 2) // 2 if self.total else (k + 1) ** 2) + len(extra)
 
 
 def _check_hook(hook, what):

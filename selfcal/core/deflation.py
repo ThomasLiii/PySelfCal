@@ -7,9 +7,10 @@ weakly, and a Krylov solver (LSQR, LSMR) resolves it last. How slowly depends on
 more such patterns): from tens of iterations to thousands. Deflation removes them from the
 iterations.
 
-**The space.** For each sky term, the patterns ``f_a(x) f_b(y)`` (``a, b = 0 ... order``) over the
-bounding box of the term's covered pixels: cosines ``cos(pi a u)`` (``u`` from 0 to 1 across the
-box) or Legendre polynomials, plus the Legendre polynomials of degree at most :data:`POLY_ALWAYS`
+**The space.** For each sky term, the patterns ``f_a(x) f_b(y)`` (``a, b = 0 ... order``; those with
+``a + b <= order`` with ``Deflate(total=True)``) over the bounding box of the term's covered pixels:
+cosines ``cos(pi a u)`` (``u`` from 0 to 1 across the box) or Legendre polynomials, plus the Legendre
+polynomials of degree at most :data:`POLY_ALWAYS` they do not contain
 (so a plane or quadratic gauge is in the space whole, never in part). A pattern alone is not slow (the offsets cannot leave it); a pattern
 together with the offsets that absorb it best is. So each pattern ``F`` is paired with its exact
 offset response,
@@ -1096,8 +1097,14 @@ class Deflation:
         del fs, pix
         col_norm = (np.ones(nS) if scale is None
                     else 1.0 / np.asarray(scale if self.S is None else np.asarray(scale)[self.S], dtype=np.float64))
-        # The patterns: (order + 1)^2 per deflated term, on the term's covered bounding box.
+        # The patterns: (order + 1)^2 per deflated term (those with a + c <= order with Deflate(total=True)), on the
+        # term's covered bounding box.
         order, basis = int(settings.order), str(settings.basis)
+        total = bool(getattr(settings, 'total', False))
+
+        def inside(a, c):
+            """Whether the product of the axis functions a and c is one of the basis's patterns."""
+            return a + c <= order if total else (a <= order and c <= order)
         # (sel, x function, y function, box corner) per pattern; the values are made row by row into the pattern
         # array below, one pattern's temporaries at a time
         labels, rows_of, term_table = [], [], []
@@ -1112,6 +1119,8 @@ class Deflation:
             fy = axis_functions(basis, order, y1 - y0 + 1)
             for a in range(order + 1):
                 for c in range(order + 1):
+                    if not inside(a, c):
+                        continue
                     labels.append(f"{name}:{a},{c}")
                     rows_of.append((sel, fx[a], fy[c], x0, y0))
             if basis != 'polynomial' or order < POLY_ALWAYS:
@@ -1119,7 +1128,7 @@ class Deflation:
                 py = axis_functions('polynomial', POLY_ALWAYS, y1 - y0 + 1)
                 for a in range(POLY_ALWAYS + 1):
                     for c in range(POLY_ALWAYS + 1 - a):
-                        if a + c == 0 or (basis == 'polynomial' and a <= order and c <= order):
+                        if a + c == 0 or (basis == 'polynomial' and inside(a, c)):
                             continue
                         labels.append(f"{name}:P{a},{c}")
                         rows_of.append((sel, px[a], py[c], x0, y0))
@@ -1202,7 +1211,8 @@ class Deflation:
             cuts[2:2] = (np.flatnonzero(kind[1:] != kind[:-1]) + 1 + n_sky).tolist()
         self._cuts, self._sky_end = cuts, n_sky
         self.held_columns = 0 if held_off is None else int(held_off.size)
-        logger.info(f"Deflation: {k} patterns ({basis}, order {order}) of {len(terms)} sky term(s) on {nS} "
+        logger.info(f"Deflation: {k} patterns ({basis}, order {order}{', a + b <= order' if total else ''}) of "
+                    f"{len(terms)} sky term(s) on {nS} "
                     f"columns ({n_sky_S} sky, {n_off} offset and other)"
                     + ('' if held_off is None else f"; {held_off.size} offset columns of the terms Deflate(offsets=) "
                        "leaves out, their response held at zero"))
@@ -2371,6 +2381,8 @@ class Deflation:
                    'patterns': len(self.labels), 'direct': False, 'columns': int(self.nS),
                    'pairing_residual': float(self.pairing_residual), 'pattern_labels': list(self.labels),
                    'signature_exclusions': self.signature_info}
+            if getattr(st, 'total', False):
+                out['total'] = True
             if self.held_columns:
                 out['held_columns'] = self.held_columns
             return out
@@ -2394,6 +2406,8 @@ class Deflation:
                 'excluded_degenerate': self.exclusion_info,                                        # Deflate(exclude=): the selection, or None
                 'seen_constrained': None if self.exclusion_info is None else [float(v) for v in np.sort(self.seen_constrained)],
                 'coefficients': [float(v) for v in self.c_star]}                                   # the kept directions' solved amplitudes, in kept order
+        if getattr(st, 'total', False):
+            out['total'] = True                                                                    # Deflate(total=True): a + b <= order
         if self.signature_info is not None:
             out['signature_exclusions'] = self.signature_info                                      # Offsets(exclude=SkySignature): the terms constrained
         if self.held_columns:                                                                      # Deflate(offsets=)
