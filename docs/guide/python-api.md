@@ -248,6 +248,8 @@ replaces its column constants with one constant per detector pixel shared by eve
 min_observations=2)`), its deflation solving the per-frame terms' response alone
 (`sc.Deflate(offsets=("spectral", "xs_term"))`). Both take their terms over the subchannels that
 `jobs.channel(channel, num_ch=num_ch)` solves, within the band's edges.
+`pixels_final_polynomial(detector, channel)` is `pixels_final` with the deflation's sky patterns the Legendre products of total degree at most `SKY_PATTERN_DEGREE[detector]`
+(`sc.Deflate(n, basis="polynomial", total=True)`).
 
 `sc.Fit` is the solve (iterations, the outlier clip, masks, weights, tolerance, solver, its
 starting vector, per-frame hooks, the post-solve gauge `sc.Gauge` of a per-frame gradient model); `sc.Coadd` the
