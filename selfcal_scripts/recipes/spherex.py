@@ -218,6 +218,28 @@ def pixels_final(channel, num_sub=10, num_ch=17, num_col=1):
                         name='subch_varweight_pixels_final_continuous')
 
 
+#: The largest total degree of the polynomial sky patterns of :func:`pixels_final_polynomial`, by detector (the user,
+#: 2026-12-16): twice the number of exposure widths (2040 px x 6.15 arcsec = 3.49 deg) across the box of a channel's
+#: covered pixels on the NEP W17 grid, that number rounded to the nearest integer. It is 8 in bands 2 and 5 (3.5 to
+#: 4.2 widths) and 12 in bands 1, 3, 4 and 6 (5.5 to 6.1 widths).
+SKY_PATTERN_DEGREE = {1: 12, 2: 8, 3: 12, 4: 12, 5: 8, 6: 12}
+
+
+def pixels_final_polynomial(detector, channel, num_sub=10, num_ch=17, num_col=1):
+    """:func:`pixels_final` with other sky patterns in its deflation. The x-slopes' ``SkySignature('all')`` exclusion
+    uses the same patterns. They are the Legendre products ``P_a(2u - 1) P_b(2v - 1)`` of total degree ``a + b <= n``,
+    with ``u`` and ``v`` from 0 to 1 across the box of the sky term's covered pixels
+    (``sc.Deflate(n, basis='polynomial', total=True)``: ``(n + 1)(n + 2) / 2`` patterns, the constant included), and
+    ``n = SKY_PATTERN_DEGREE[detector]``. Their span, the polynomials of total degree at most ``n``, does not depend
+    on the origin, the scale or the orientation of the coordinates. Every other setting is pixels_final's; its own
+    patterns are the cosine products of degree up to 4 in each axis (30 patterns). Products carry
+    'subch_varweight_pixels_final_continuous_legendre_total<n>'."""
+    base = pixels_final(channel, num_sub, num_ch, num_col)
+    n = SKY_PATTERN_DEGREE[detector]
+    deflate = base.fit.deflate.replace(order=n, basis='polynomial', total=True)
+    return base.replace(fit=base.fit.replace(deflate=deflate), name=f'{base.name}_legendre_total{n}')
+
+
 # ---------------------------------------------------------------------------------------------- PAH lines
 #: The three PAH features of the multi-line fits, with the shipped realistic templates.
 LINES3 = [T.line(name, damping=5e-3) for name in ('aromatic', 'aliphatic', 'plateau')]

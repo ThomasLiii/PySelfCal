@@ -343,6 +343,31 @@ def test_the_cosine_patterns_recognise_a_plane_gauge_whole():
         assert _rel(x, x_plain) < 1e-7, n
 
 
+def test_patterns_bounded_by_their_total_degree():
+    """Deflate(total=True): the products with a + b <= order alone (with the polynomial basis, the polynomials of total
+    degree at most order), the low-degree polynomials added only where the set lacks them; the same least-squares
+    solution, both gauges of the chunk system recognised; the default left out of the encoding."""
+    assert sc.Deflate(6, basis='polynomial', total=True).patterns_per_term == 28
+    assert sc.Deflate(3, basis='polynomial', total=True).patterns_per_term == 10
+    assert sc.Deflate(1, basis='polynomial', total=True).patterns_per_term == 3 + 3      # + x^2, x y, y^2
+    assert sc.Deflate(3, total=True).patterns_per_term == 10 + 5                         # cosines + the 5 polynomials
+    assert 'total' not in sc.Deflate(4).to_dict() and sc.Deflate(4, total=True).to_dict()['total'] is True
+    with pytest.raises(ConfigError, match='total'):
+        sc.Deflate(4, total=1)
+    x_plain = _converged(CHUNK)
+    x, rec = _solve(CHUNK, deflate=sc.Deflate(3, basis='polynomial', total=True))
+    assert _rel(x, x_plain) < 1e-7
+    d = json.loads(rec.deflation)
+    labels = sorted(lbl.split(':', 1)[1] for lbl in d['pattern_labels'])
+    assert labels == sorted(f'{a},{c}' for a in range(4) for c in range(4) if a + c <= 3)
+    assert d['patterns'] == 10 and d['total'] is True and d['gauges'] == 2
+    for n in (1, 2):                                       # order below 2: the missing quadratics are added, once each
+        x, rec = _solve(CHUNK, deflate=sc.Deflate(n, basis='polynomial', total=True))
+        d = json.loads(rec.deflation)
+        assert d['patterns'] == 6 and len(set(d['pattern_labels'])) == 6, n
+        assert _rel(x, x_plain) < 1e-7, n
+
+
 def _x_gradient(x, system=NEAR_NULL):
     """The coefficient of x in the degree-2 fit of the sky of a full-layout solution."""
     A, b, npix, grid = system
